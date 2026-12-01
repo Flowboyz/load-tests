@@ -30,62 +30,191 @@ def parse_dtls_fingerprint(sdp):
         }]
     }
 
-def parse_rtp_parameters(sdp, kind):
-    payload_type = 96 if kind == "video" else 111
+def _parse_fmtp_params(fmtp_str):
+    params = {}
+    for pair in fmtp_str.split(";"):
+        pair = pair.strip()
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if v.isdigit():
+                params[k] = int(v)
+            else:
+                params[k] = v
+    return params
+
+def parse_rtp_parameters(sdp, kind, router_capabilities=None):
+    mid = None
     ssrc = None
+    rtx_ssrc = None
     cname = "bot-cname"
-    
+    rtpmaps = {}      # pt -> (codec_name, clock_rate, channels)
+    fmtps = {}        # pt -> dict
+    rtcp_fb_map = {}  # pt -> list of {"type": ..., "parameter": ...}
+    extmaps = []      # list of {"uri": ..., "id": ...}
+
     lines = sdp.split("\r\n")
     in_media = False
     for line in lines:
         if line.startswith(f"m={kind}"):
             in_media = True
-            parts = line.split(" ")
-            if len(parts) > 3:
-                payload_type = int(parts[3])
         elif line.startswith("m=") and in_media:
             break
         elif in_media:
-            if line.startswith("a=ssrc:"):
+            if line.startswith("a=mid:"):
+                mid = line[6:].strip()
+            elif line.startswith("a=extmap:"):
+                parts = line[9:].strip().split(" ")
+                if len(parts) >= 2 and parts[0].isdigit():
+                    extmaps.append({"uri": parts[1].strip(), "id": int(parts[0])})
+            elif line.startswith("a=rtpmap:"):
+                rest = line[9:].strip()
+                parts = rest.split(" ", 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    pt = int(parts[0])
+                    codec_parts = parts[1].split("/")
+                    codec_name = codec_parts[0].strip()
+                    clock_rate = int(codec_parts[1]) if len(codec_parts) > 1 and codec_parts[1].isdigit() else (90000 if kind == "video" else 48000)
+                    channels = int(codec_parts[2]) if len(codec_parts) > 2 and codec_parts[2].isdigit() else None
+                    rtpmaps[pt] = (codec_name, clock_rate, channels)
+            elif line.startswith("a=fmtp:"):
+                rest = line[7:].strip()
+                parts = rest.split(" ", 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    fmtps[int(parts[0])] = _parse_fmtp_params(parts[1])
+            elif line.startswith("a=rtcp-fb:"):
+                rest = line[10:].strip()
+                parts = rest.split(" ", 1)
+                if parts[0].isdigit():
+                    pt = int(parts[0])
+                    fb_parts = parts[1].strip().split(" ", 1) if len(parts) > 1 else [""]
+                    fb_type = fb_parts[0].strip()
+                    fb_param = fb_parts[1].strip() if len(fb_parts) > 1 else ""
+                    if fb_type:
+                        rtcp_fb_map.setdefault(pt, []).append({"type": fb_type, "parameter": fb_param})
+            elif line.startswith("a=ssrc-group:FID "):
+                fid_parts = line[17:].strip().split(" ")
+                if len(fid_parts) >= 2 and fid_parts[0].isdigit() and fid_parts[1].isdigit():
+                    ssrc = int(fid_parts[0])
+                    rtx_ssrc = int(fid_parts[1])
+            elif line.startswith("a=ssrc:"):
                 parts = line[7:].split(" ")
-                ssrc = int(parts[0])
-                for p in parts[1:]:
-                    if p.startswith("cname:"):
-                        cname = p[6:]
-                        
+                if parts and parts[0].isdigit():
+                    cand_ssrc = int(parts[0])
+                    if ssrc is None:
+                        ssrc = cand_ssrc
+                    if cand_ssrc == ssrc:
+                        for p in parts[1:]:
+                            if p.startswith("cname:"):
+                                cname = p[6:]
+
     if ssrc is None:
         ssrc = random.randint(100000, 999999)
-        
-    if kind == "video":
-        codecs = [{
-            "mimeType": "video/VP8",
-            "payloadType": payload_type,
-            "clockRate": 90000,
-            "parameters": {}
-        }]
+
+    # Filter header extensions to those supported by the SFU router
+    allowed_uris = None
+    if isinstance(router_capabilities, dict) and router_capabilities.get("headerExtensions"):
+        allowed_uris = {h.get("uri") for h in router_capabilities.get("headerExtensions", []) if h.get("uri")}
     else:
-        codecs = [{
+        allowed_uris = {
+            "urn:ietf:params:rtp-hdrext:sdes:mid",
+            "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+            "urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+        }
+    header_extensions = [ext for ext in extmaps if ext["uri"] in allowed_uris]
+
+    codecs = []
+    rtx_pt = None
+
+    if kind == "video":
+        selected_pt = None
+        selected_codec = None
+        # Prefer VP8 first, then H264
+        for target_name in ("vp8", "h264"):
+            for pt, (cname_sdp, clk, ch) in rtpmaps.items():
+                if cname_sdp.lower() == target_name:
+                    selected_pt = pt
+                    selected_codec = cname_sdp.upper() if target_name == "h264" else "VP8"
+                    break
+            if selected_pt is not None:
+                break
+
+        if selected_pt is None:
+            selected_pt = 96
+            selected_codec = "VP8"
+
+        fb_list = list(rtcp_fb_map.get(selected_pt, []))
+        # Ensure NACK/PLI/FIR feedback is present so SFU can request keyframes for browser subscribers
+        existing_fb = {(fb["type"], fb.get("parameter", "")) for fb in fb_list}
+        for req_fb in (
+            {"type": "nack", "parameter": ""},
+            {"type": "nack", "parameter": "pli"},
+            {"type": "ccm", "parameter": "fir"},
+            {"type": "goog-remb", "parameter": ""},
+        ):
+            if (req_fb["type"], req_fb["parameter"]) not in existing_fb:
+                fb_list.append(req_fb)
+
+        codecs.append({
+            "mimeType": f"video/{selected_codec}",
+            "payloadType": selected_pt,
+            "clockRate": 90000,
+            "parameters": fmtps.get(selected_pt, {}),
+            "rtcpFeedback": fb_list,
+        })
+
+        # Find matching RTX payload type if present
+        for pt, (cname_sdp, clk, ch) in rtpmaps.items():
+            if cname_sdp.lower() == "rtx" and fmtps.get(pt, {}).get("apt") == selected_pt:
+                rtx_pt = pt
+                codecs.append({
+                    "mimeType": "video/rtx",
+                    "payloadType": rtx_pt,
+                    "clockRate": 90000,
+                    "parameters": {"apt": selected_pt},
+                })
+                break
+    else:
+        selected_pt = None
+        selected_channels = 2
+        selected_clk = 48000
+        for pt, (cname_sdp, clk, ch) in rtpmaps.items():
+            if cname_sdp.lower() == "opus":
+                selected_pt = pt
+                selected_clk = clk or 48000
+                selected_channels = ch or 2
+                break
+        if selected_pt is None:
+            selected_pt = 111
+
+        opus_params = {"minptime": 10, "useinbandfec": 1}
+        opus_params.update(fmtps.get(selected_pt, {}))
+        codecs.append({
             "mimeType": "audio/opus",
-            "payloadType": payload_type,
-            "clockRate": 48000,
-            "channels": 2,
-            "parameters": {
-                "minptime": 10,
-                "useinbandfec": 1
-            }
-        }]
-        
-    return {
+            "payloadType": selected_pt,
+            "clockRate": selected_clk,
+            "channels": selected_channels,
+            "parameters": opus_params,
+            "rtcpFeedback": rtcp_fb_map.get(selected_pt, []),
+        })
+
+    encoding = {"ssrc": ssrc}
+    if kind == "video" and rtx_pt is not None and rtx_ssrc is not None:
+        encoding["rtx"] = {"ssrc": rtx_ssrc}
+
+    rtp_params = {
         "codecs": codecs,
-        "headerExtensions": [],
-        "encodings": [{
-            "ssrc": ssrc,
-        }],
+        "headerExtensions": header_extensions,
+        "encodings": [encoding],
         "rtcp": {
             "cname": cname,
             "reducedSize": True
         }
     }
+    if mid is not None:
+        rtp_params["mid"] = mid
+    return rtp_params
 
 def build_remote_sdp_answer(local_sdp, transport_params, is_recv=False):
     ice_params = transport_params.get("iceParameters", {})
@@ -112,27 +241,33 @@ def build_remote_sdp_answer(local_sdp, transport_params, is_recv=False):
         
     lines = local_sdp.split("\r\n")
     new_lines = []
+    fingerprint_emitted_in_section = False
     
     for line in lines:
         if line.startswith("a=setup:"):
             new_lines.append("a=setup:passive")
         elif line.startswith("a=fingerprint:"):
-            new_lines.append(f"a=fingerprint:{remote_algo} {remote_fingerprint}")
+            if not fingerprint_emitted_in_section and remote_fingerprint:
+                new_lines.append(f"a=fingerprint:{remote_algo} {remote_fingerprint}")
+                fingerprint_emitted_in_section = True
         elif line.startswith("a=ice-ufrag:"):
             new_lines.append(f"a=ice-ufrag:{ice_params.get('usernameFragment')}")
         elif line.startswith("a=ice-pwd:"):
             new_lines.append(f"a=ice-pwd:{ice_params.get('password')}")
         elif line.startswith("m="):
+            fingerprint_emitted_in_section = False
             new_lines.append(line)
             for cand_line in candidate_lines:
                 new_lines.append(cand_line)
+            if candidate_lines:
+                new_lines.append("a=end-of-candidates")
         elif line.startswith("a=sendrecv"):
             new_lines.append("a=sendonly" if is_recv else "a=recvonly")
         elif line.startswith("a=sendonly"):
             new_lines.append("a=recvonly")
         elif line.startswith("a=recvonly"):
             new_lines.append("a=sendonly")
-        elif line.startswith("a=ssrc:"):
+        elif line.startswith("a=candidate:") or line.startswith("a=end-of-candidates") or line.startswith("a=ssrc:") or line.startswith("a=ssrc-group:"):
             continue
         elif line.startswith("a=rtcp-fb:") or line.startswith("a=rtpmap:") or line.startswith("a=fmtp:"):
             new_lines.append(line)
@@ -210,13 +345,18 @@ class WebRTCClient:
         
         self.pc_send = None
         self.pc_recv = None
+        self.pc_screen = None
         self.video_track = None
         self.audio_track = None
+        self.screen_track = None
+        self.screen_sender = None
         
         self.send_request = None
         self.router_capabilities = {}
         self.send_transport_params = {}
         self.send_transport_id = None
+        self.screen_transport_params = {}
+        self.screen_transport_id = None
         self.recv_transport_params = {}
         self.recv_transport_id = None
         self._recv_transport_connected = False
@@ -231,6 +371,8 @@ class WebRTCClient:
         # State tracking
         self._ice_state = "new"
         self._dtls_state = "new"
+        self._screen_ice_state = "new"
+        self._screen_dtls_state = "new"
         self._start_time = None
         self._ice_connected_time = None
         self._dtls_connected_time = None
@@ -322,7 +464,7 @@ class WebRTCClient:
                 })
                 
                 # 5. Produce video and audio on server (handle large-room publish limits gracefully)
-                video_params = parse_rtp_parameters(local_sdp, "video")
+                video_params = parse_rtp_parameters(local_sdp, "video", self.router_capabilities)
                 try:
                     vid_res = await send_request("produce", "produced", {
                         "transportId": transport_id,
@@ -332,10 +474,10 @@ class WebRTCClient:
                     })
                     if isinstance(vid_res, dict):
                         self.video_producer_id = vid_res.get("id")
-                except Exception:
-                    pass
+                except Exception as vid_err:
+                    print(f"[WebRTC Bot-{self.bot_id}] Camera produce skipped/failed: {vid_err}", flush=True)
                 
-                audio_params = parse_rtp_parameters(local_sdp, "audio")
+                audio_params = parse_rtp_parameters(local_sdp, "audio", self.router_capabilities)
                 try:
                     aud_res = await send_request("produce", "produced", {
                         "transportId": transport_id,
@@ -345,8 +487,8 @@ class WebRTCClient:
                     })
                     if isinstance(aud_res, dict):
                         self.audio_producer_id = aud_res.get("id")
-                except Exception:
-                    pass
+                except Exception as aud_err:
+                    print(f"[WebRTC Bot-{self.bot_id}] Audio produce skipped/failed: {aud_err}", flush=True)
                 
                 # 6. Set Remote Description (SDP Answer) to trigger ICE/DTLS handshake
                 remote_sdp = build_remote_sdp_answer(local_sdp, transport_params)
@@ -378,7 +520,8 @@ class WebRTCClient:
                     codec=codec,
                     resolution=resolution
                 )
-                
+
+                print(f"[WebRTC Bot-{self.bot_id}] Media transport ready: ice={self._ice_state} dtls={self._dtls_state} cam_prod={self.video_producer_id} aud_prod={self.audio_producer_id}", flush=True)
                 return self._ice_state in ("connected", "completed")
                 
             except Exception as exc:
@@ -792,33 +935,104 @@ class WebRTCClient:
             pass
         return False
 
-    async def start_screen_share(self, client_event_id=None):
-        if not self.pc_send:
-            return False
+    async def start_screen_share(self, client_event_id=None, on_before_produce=None):
+        """Starts a dedicated RTCPeerConnection + Mediasoup send transport for screen sharing."""
+        if self.pc_screen or self.screen_producer_id:
+            await self.stop_screen_share()
+
         self.screen_track = MediaGenerator.create_video_track(self.bot_id, self.bot_name, self.quality, is_screen=True)
-        self.screen_sender = self.pc_send.addTrack(self.screen_track)
-        
+        self._screen_ice_state = "new"
+        self._screen_dtls_state = "new"
+
         if self.send_request:
             try:
-                offer = await self.pc_send.createOffer()
-                await self.pc_send.setLocalDescription(offer)
-                local_sdp = self.pc_send.localDescription.sdp
-                screen_params = parse_rtp_parameters(local_sdp, "video")
+                transport_data = await self.send_request("createWebRtcTransport", "transportCreated", {"direction": "send"})
+                screen_params = transport_data.get("transportParams", {})
+                screen_tid = screen_params.get("id")
+                if not screen_tid:
+                    return False
+                self.screen_transport_params = screen_params
+                self.screen_transport_id = screen_tid
+
+                self.pc_screen = RTCPeerConnection()
+
+                @self.pc_screen.on("iceconnectionstatechange")
+                def on_screen_ice_change():
+                    if self.pc_screen:
+                        self._screen_ice_state = self.pc_screen.iceConnectionState
+
+                @self.pc_screen.on("connectionstatechange")
+                def on_screen_conn_change():
+                    if self.pc_screen and self.pc_screen.connectionState == "connected":
+                        self._screen_dtls_state = "connected"
+
+                self.screen_sender = self.pc_screen.addTrack(self.screen_track)
+                offer = await self.pc_screen.createOffer()
+                await self.pc_screen.setLocalDescription(offer)
+                local_sdp = self.pc_screen.localDescription.sdp
+
+                local_dtls = parse_dtls_fingerprint(local_sdp)
+                await self.send_request("connectWebRtcTransport", "transportConnected", {
+                    "transportId": screen_tid,
+                    "dtlsParameters": local_dtls
+                })
+
+                screen_rtp = parse_rtp_parameters(local_sdp, "video", self.router_capabilities)
                 req_payload = {
-                    "transportId": self.send_transport_id or "send-transport",
+                    "transportId": screen_tid,
                     "kind": "video",
-                    "rtpParameters": screen_params,
+                    "rtpParameters": screen_rtp,
                     "appData": {"source": "screen"}
                 }
                 if client_event_id:
                     req_payload["clientEventId"] = client_event_id
+
+                if on_before_produce is not None:
+                    await on_before_produce()
+
                 res = await self.send_request("produce", "produced", req_payload)
-                if isinstance(res, dict) and res.get("id"):
-                    self.screen_producer_id = res.get("id")
-                    return self.screen_producer_id
-            except Exception:
+                if not isinstance(res, dict) or not res.get("id"):
+                    await self.stop_screen_share()
+                    return False
+
+                self.screen_producer_id = res.get("id")
+
+                remote_sdp = build_remote_sdp_answer(local_sdp, screen_params)
+                await self.pc_screen.setRemoteDescription(RTCSessionDescription(sdp=remote_sdp, type="answer"))
+
+                start_wait = time.time()
+                while self._screen_ice_state not in ("connected", "completed") or self._screen_dtls_state != "connected":
+                    if time.time() - start_wait > 10.0:
+                        break
+                    await asyncio.sleep(0.1)
+
+                print(f"[WebRTC Bot-{self.bot_id}] Screen transport ready: ice={self._screen_ice_state} dtls={self._screen_dtls_state} scr_prod={self.screen_producer_id}", flush=True)
+                asyncio.create_task(self._log_screen_rtp_stats(self.pc_screen))
+                return self.screen_producer_id
+            except Exception as err:
+                print(f"[WebRTC Bot-{self.bot_id}] Screen share failed: {err}", flush=True)
+                await self.stop_screen_share()
                 return False
+
+        if self.pc_send:
+            self.screen_sender = self.pc_send.addTrack(self.screen_track)
         return True
+
+    async def _log_screen_rtp_stats(self, pc):
+        try:
+            await asyncio.sleep(1.5)
+            if not pc or self.pc_screen is not pc:
+                return
+            stats = await pc.getStats()
+            pkts = 0
+            b_sent = 0
+            for s in stats.values():
+                if getattr(s, "type", None) == "outbound-rtp":
+                    pkts += int(getattr(s, "packetsSent", 0) or 0)
+                    b_sent += int(getattr(s, "bytesSent", 0) or 0)
+            print(f"[WebRTC Bot-{self.bot_id}] Screen RTP outbound: packets={pkts} bytes={b_sent}", flush=True)
+        except Exception:
+            pass
 
     async def stop_screen_share(self, client_event_id=None):
         if self.send_request and self.screen_producer_id:
@@ -834,15 +1048,33 @@ class WebRTCClient:
                 pass
             finally:
                 self.screen_producer_id = None
-        if not self.pc_send or not hasattr(self, "screen_sender") or not self.screen_sender:
-            return True
-        try:
-            self.pc_send.removeTrack(self.screen_sender)
-            self.screen_sender = None
-            self.screen_track = None
-            return True
-        except Exception:
-            return False
+
+        if self.screen_track:
+            try:
+                self.screen_track.stop()
+            except Exception:
+                pass
+
+        if self.pc_screen:
+            pc_to_close = self.pc_screen
+            self.pc_screen = None
+            self.screen_transport_id = None
+            self.screen_transport_params = {}
+            try:
+                await asyncio.wait_for(pc_to_close.close(), timeout=2.0)
+            except Exception:
+                pass
+        elif self.pc_send and hasattr(self, "screen_sender") and self.screen_sender:
+            try:
+                self.pc_send.removeTrack(self.screen_sender)
+            except Exception:
+                pass
+
+        self.screen_sender = None
+        self.screen_track = None
+        self._screen_ice_state = "new"
+        self._screen_dtls_state = "new"
+        return True
 
     async def send_media(self, stream_type, enabled):
         """
@@ -857,9 +1089,21 @@ class WebRTCClient:
         await asyncio.sleep(0.01)
 
     async def close(self):
-        if hasattr(self, "screen_sender") and self.screen_sender:
+        if self.pc_screen or self.screen_producer_id or (hasattr(self, "screen_sender") and self.screen_sender):
             await self.stop_screen_share()
+        for tr in (self.video_track, self.audio_track):
+            if tr:
+                try:
+                    tr.stop()
+                except Exception:
+                    pass
         if self.pc_send:
-            await self.pc_send.close()
+            try:
+                await asyncio.wait_for(self.pc_send.close(), timeout=2.0)
+            except Exception:
+                pass
         if self.pc_recv:
-            await self.pc_recv.close()
+            try:
+                await asyncio.wait_for(self.pc_recv.close(), timeout=2.0)
+            except Exception:
+                pass

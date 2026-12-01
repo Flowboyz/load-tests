@@ -61,6 +61,11 @@ CHAT_MESSAGES = [
     "Glad to be here.",
 ]
 
+REACTION_EMOJIS = [
+    "👍", "👏", "❤️", "🎉", "😂", "😮",
+    "🤔", "🔥", "💯", "✅", "👋", "🙌",
+]
+
 # Shared registry for cross-confirmation log resolving
 # Shared registry for cross-confirmation log resolving
 class Registry:
@@ -493,7 +498,7 @@ async def action_loop(
     auto_camera=False, auto_mic=False, auto_screen_share=False, is_viewer=False,
     send_request=None
 ):
-    camera_on = True if auto_camera else False
+    camera_on = True if (auto_camera or (camera_enabled and webrtc_client is not None)) else False
     is_muted = False if auto_mic else True
     hand_raised = False
     screen_sharing = True if auto_screen_share else False
@@ -505,15 +510,23 @@ async def action_loop(
 
     async def send_screen_share_action(enable_share, client_event_id, sent_ts, action_now):
         nonlocal sig_send_transport_id, sig_screen_producer_id, screen_sharing
-        pending.add("screen_share", enable_share, action_now, client_event_id)
-        await registry.record_sent(my_user_id, "screen_share", enable_share, client_event_id, bot_id, fingerprint.get("os_type"), fingerprint.get("browser_name"), fingerprint.get("device_type"))
-        await logger.log_action(bot_id, name, email, "screen_share", enable_share, "sent", fingerprint=fingerprint,
-                                sender_bot_id=bot_id, sender_os=fingerprint.get("os_type"), sender_browser=fingerprint.get("browser_name"), sender_device_type=fingerprint.get("device_type"),
-                                client_event_id=client_event_id, sent_timestamp=sent_ts)
+
+        async def register_sent():
+            sent_now = time.time()
+            sent_iso = datetime.datetime.utcnow().isoformat() + "Z"
+            pending.add("screen_share", enable_share, sent_now, client_event_id)
+            await registry.record_sent(my_user_id, "screen_share", enable_share, client_event_id, bot_id, fingerprint.get("os_type"), fingerprint.get("browser_name"), fingerprint.get("device_type"))
+            await logger.log_action(bot_id, name, email, "screen_share", enable_share, "sent", fingerprint=fingerprint,
+                                    sender_bot_id=bot_id, sender_os=fingerprint.get("os_type"), sender_browser=fingerprint.get("browser_name"), sender_device_type=fingerprint.get("device_type"),
+                                    client_event_id=client_event_id, sent_timestamp=sent_iso)
+
+        if not (enable_share and webrtc_client):
+            await register_sent()
+
         try:
             if enable_share:
                 if webrtc_client:
-                    res = await webrtc_client.start_screen_share(client_event_id=client_event_id)
+                    res = await webrtc_client.start_screen_share(client_event_id=client_event_id, on_before_produce=register_sent)
                     if not res:
                         raise RuntimeError("SCREEN_SHARE_PRODUCE_FAILED")
                     await webrtc_client.send_media("screen", True)
@@ -668,7 +681,7 @@ async def action_loop(
             if camera_enabled: choices.append("camera")
             if mic_enabled: choices.append("mic")
             if hand_enabled: choices.append("hand")
-            if screen_share_enabled: choices.append("screen_share")
+            if screen_share_enabled and (not auto_screen_share or "screen_share_toggle" in scenarios): choices.append("screen_share")
             if "note_update" in scenarios: choices.append("note_update")
             if ("speaker_promotion_storm" in scenarios or "speaker_promotion" in scenarios) and role in ("viewer", "attendee"):
                 choices.append("speaker_promotion_request")
@@ -709,11 +722,12 @@ async def action_loop(
                         pending.add("hand", True, now, client_event_id)
                         await logger.log_action(bot_id, name, email, "speaker_promotion_requested", "requested", "sent", fingerprint=fingerprint, client_event_id=client_event_id)
                     elif act == "reaction":
-                        emoji = random.choice(["👍", "👏", "❤️", "🎉", "🔥"])
+                        emoji = random.choice(REACTION_EMOJIS)
                         client_event_id = f"ce_rct_{uuid.uuid4().hex[:8]}"
                         sent_ts = datetime.datetime.utcnow().isoformat() + "Z"
                         payload = {
                             "type": "reaction",
+                            "reaction": emoji,
                             "emoji": emoji,
                             "clientEventId": client_event_id,
                             "sentTimestamp": sent_ts,
@@ -1539,7 +1553,7 @@ async def ws_session(
                                     client_id = msg.get("clientMsgId") or msg.get("clientEventId")
                                     act = f"chat:{client_id}" if client_id else "chat"
                                 elif mtype == "reaction":
-                                    val = msg.get("emoji")
+                                    val = msg.get("reaction") or msg.get("emoji")
                                     act = "reaction"
                                 elif mtype == "audio_connection_status":
                                     val = msg.get("status")
@@ -2254,9 +2268,9 @@ async def main(args):
                     bot_chat_enabled = not args.no_chat
                 else:
                     # Check individual publisher ID mappings
-                    bot_camera_enabled = (not args.no_camera) and (is_bot_in_range(bot_id, args.camera_publishers) or args.auto_camera)
-                    bot_mic_enabled = (not args.no_mic) and (is_bot_in_range(bot_id, args.mic_publishers) or args.auto_mic)
-                    bot_screen_share_enabled = (not args.no_screen_share) and (is_bot_in_range(bot_id, args.screen_share_publishers) or args.auto_screen_share)
+                    bot_camera_enabled = (not args.no_camera) and is_bot_in_range(bot_id, args.camera_publishers)
+                    bot_mic_enabled = (not args.no_mic) and is_bot_in_range(bot_id, args.mic_publishers)
+                    bot_screen_share_enabled = (not args.no_screen_share) and is_bot_in_range(bot_id, args.screen_share_publishers)
                     bot_hand_enabled = not args.no_handraise
                     bot_chat_enabled = not args.no_chat
 
