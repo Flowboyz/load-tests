@@ -1,0 +1,17 @@
+# Python environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets and local developer config overrides
+.env
+config.local.json
+
+# Generated test outputs and cached synthetic media
+reports/
+scratch/
+*.wav
+*.jsonl
+*.log

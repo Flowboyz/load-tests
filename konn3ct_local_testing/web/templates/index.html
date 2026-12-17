@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Konn3ct Local Developer Testing Toolkit</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-alt: #172033;
+      --border: #26324a;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      padding: 16px 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    h1 { margin: 0; font-size: 1.15rem; font-weight: 700; }
+    .subtitle { color: var(--muted); font-size: 0.85rem; }
+    .container {
+      max-width: 1280px;
+      margin: 20px auto;
+      padding: 0 20px;
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      gap: 20px;
+    }
+    @media (max-width: 960px) { .container { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 1rem; color: #f8fafc; }
+    label { display: block; font-size: 0.78rem; color: var(--muted); margin: 8px 0 4px; }
+    input, select {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .row > * { flex: 1; }
+    button {
+      padding: 8px 14px;
+      border-radius: 6px;
+      border: none;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+      background: var(--accent);
+      color: #fff;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary { background: var(--panel-alt); border: 1px solid var(--border); color: var(--text); }
+    button.danger { background: var(--red); }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      background: var(--panel-alt);
+      color: var(--muted);
+    }
+    .badge.ok { background: rgba(16, 185, 129, 0.16); color: var(--green); }
+    .badge.fail { background: rgba(239, 68, 68, 0.16); color: var(--red); }
+    .badge.running { background: rgba(59, 130, 246, 0.18); color: #60a5fa; }
+    .scenario-item {
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .scenario-item p { margin: 4px 0 0; font-size: 0.8rem; color: var(--muted); }
+    pre.logbox {
+      background: #060913;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      height: 260px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+      color: #cbd5e1;
+      margin: 0;
+    }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 0.84rem; }
+    .checkbox-row input { width: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    a { color: #60a5fa; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Konn3ct Local Developer Testing Toolkit</h1>
+      <div class="subtitle">Real-browser WebRTC/AudioRenderer diagnostics &amp; local multi-bot suites</div>
+    </div>
+    <div id="healthStatusPill"><span class="badge">Preflight: Not checked</span></div>
+  </header>
+
+  <div class="container">
+    <div>
+      <div class="card">
+        <h2>Editable Target Environment</h2>
+        <label>Preset</label>
+        <select id="envPreset" onchange="applyPreset()">
+          <option value="local">Local Dev (localhost:3000 / localhost:3001)</option>
+          <option value="staging">Staging 178281stag (meet.konn3ct.net / meetingapi.konn3ct.net)</option>
+          <option value="custom">Custom Target URLs</option>
+        </select>
+
+        <label>Frontend URL</label>
+        <input id="frontendUrl" type="text" placeholder="http://localhost:3000" />
+
+        <label>Signaling / API URL</label>
+        <input id="apiUrl" type="text" placeholder="http://localhost:3001" />
+
+        <label>Default Room Slug</label>
+        <input id="roomSlug" type="text" placeholder="playwright-dev-test" />
+        <div class="subtitle" style="margin-top: 4px;">Tip: On Local Dev, any <code>playwright-*</code> slug works automatically; on Staging, use an existing created room slug (e.g. <code>testingg</code>).</div>
+
+        <div class="row">
+          <div>
+            <label>Executed By</label>
+            <input id="executedBy" type="text" placeholder="Developer Name" />
+          </div>
+          <div>
+            <label>Commit SHA (optional)</label>
+            <input id="commitSha" type="text" placeholder="git rev-parse HEAD" />
+          </div>
+        </div>
+
+        <label>External API Key (optional, masked &amp; gitignored)</label>
+        <input id="externalApiKey" type="password" placeholder="Leave blank to keep saved key" />
+        <div id="apiKeyHint" class="subtitle" style="margin-top: 4px;"></div>
+
+        <div class="checkbox-row">
+          <input id="headedMode" type="checkbox" />
+          <label for="headedMode" style="margin:0;color:var(--text);">Show browser window (Headed mode)</label>
+        </div>
+
+        <div class="row" style="margin-top: 14px;">
+          <button onclick="saveConfig()">Save Settings</button>
+          <button class="secondary" onclick="runHealthCheck()">Check Health (HTTP 200)</button>
+        </div>
+        <div id="configMsg" class="subtitle" style="margin-top:8px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>Suite Run Options</h2>
+        <div class="checkbox-row">
+          <input id="quickMode" type="checkbox" checked />
+          <label for="quickMode" style="margin:0;color:var(--text);">Quick mode (short waits for fast dev feedback)</label>
+        </div>
+        <div class="row" style="margin-top:6px;">
+          <div>
+            <label>Bot Load Count</label>
+            <input id="botCount" type="number" min="1" max="50" value="5" />
+          </div>
+          <div>
+            <label>Bot Duration (sec)</label>
+            <input id="botDuration" type="number" min="10" max="600" value="30" />
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>Test Suites</h2>
+        <div id="scenariosList">Loading scenarios...</div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:10px;">
+          <h2 style="margin:0;">Live Execution Console</h2>
+          <div style="text-align:right;">
+            <span id="activeRunBadge" class="badge">Idle</span>
+            <button id="stopBtn" class="danger" style="display:none;margin-left:8px;" onclick="stopActiveRun()">Stop</button>
+          </div>
+        </div>
+        <pre id="liveLogs" class="logbox">Select a suite above and click Run.</pre>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:8px;">
+          <h2 style="margin:0;">Generated Reports (KV12-11 Redacted)</h2>
+          <div style="text-align:right;"><button class="secondary" onclick="loadReports()">Refresh</button></div>
+        </div>
+        <table>
+          <thead><tr><th>Folder</th><th>Status</th><th>Files</th></tr></thead>
+          <tbody id="reportsBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card" id="previewCard" style="display:none;">
+        <h2 id="previewTitle">Report Preview</h2>
+        <pre id="previewContent" class="logbox" style="height:320px;"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const PRESETS = {{ presets | tojson }};
+    let activeRunId = null;
+    let pollTimer = null;
+
+    function applyPreset() {
+      const env = document.getElementById('envPreset').value;
+      if (PRESETS[env] && env !== 'custom') {
+        document.getElementById('frontendUrl').value = PRESETS[env].frontend_url;
+        document.getElementById('apiUrl').value = PRESETS[env].api_url;
+      }
+    }
+
+    function currentConfigPayload() {
+      const payload = {
+        env: document.getElementById('envPreset').value,
+        frontend_url: document.getElementById('frontendUrl').value.trim(),
+        api_url: document.getElementById('apiUrl').value.trim(),
+        room: document.getElementById('roomSlug').value.trim(),
+        executed_by: document.getElementById('executedBy').value.trim(),
+        commit_sha: document.getElementById('commitSha').value.trim(),
+        headed: document.getElementById('headedMode').checked
+      };
+      const keyVal = document.getElementById('externalApiKey').value.trim();
+      if (keyVal) payload.external_api_key = keyVal;
+      return payload;
+    }
+
+    async function loadConfig() {
+      const res = await fetch('/api/config');
+      const data = await res.json();
+      const c = data.config;
+      document.getElementById('envPreset').value = c.env || 'local';
+      document.getElementById('frontendUrl').value = c.frontend_url || '';
+      document.getElementById('apiUrl').value = c.api_url || '';
+      document.getElementById('roomSlug').value = c.room || '';
+      document.getElementById('executedBy').value = c.executed_by || '';
+      document.getElementById('commitSha').value = c.commit_sha || '';
+      document.getElementById('headedMode').checked = !!c.headed;
+      document.getElementById('apiKeyHint').textContent = c.has_external_api_key
+        ? `Saved key: ${c.external_api_key_masked}`
+        : 'No external API key saved yet.';
+    }
+
+    async function saveConfig() {
+      const res = await fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(currentConfigPayload())
+      });
+      const data = await res.json();
+      const el = document.getElementById('configMsg');
+      if (data.ok) {
+        el.textContent = 'Settings saved to config.local.json.';
+        document.getElementById('externalApiKey').value = '';
+        await loadConfig();
+      } else {
+        el.textContent = 'Error: ' + data.error;
+      }
+    }
+
+    async function runHealthCheck() {
+      const pill = document.getElementById('healthStatusPill');
+      pill.innerHTML = '<span class="badge running">Checking...</span>';
+      const res = await fetch('/api/health', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(currentConfigPayload())
+      });
+      const data = await res.json();
+      if (data.ok) {
+        pill.innerHTML = `<span class="badge ok">HTTP 200 OK (FE=${data.frontend_status}, API=${data.api_status})</span>`;
+      } else {
+        const msg = (data.errors || ['Unreachable']).join(' | ');
+        pill.innerHTML = `<span class="badge fail" title="${msg}">Health Check Failed</span>`;
+        document.getElementById('configMsg').textContent = msg;
+      }
+    }
+
+    async function loadScenarios() {
+      const res = await fetch('/api/scenarios');
+      const data = await res.json();
+      const container = document.getElementById('scenariosList');
+      container.innerHTML = '';
+      for (const s of data.scenarios) {
+        const div = document.createElement('div');
+        div.className = 'scenario-item';
+        div.innerHTML = `
+          <div>
+            <strong>${s.name}</strong> <span class="badge">${s.category}</span>
+            <p>${s.description}</p>
+          </div>
+          <button onclick="startScenario('${s.id}')">Run</button>
+        `;
+        container.appendChild(div);
+      }
+    }
+
+    async function startScenario(suiteId) {
+      const options = {
+        quick_mode: document.getElementById('quickMode').checked,
+        bots: parseInt(document.getElementById('botCount').value || '5', 10),
+        duration_s: parseInt(document.getElementById('botDuration').value || '30', 10)
+      };
+      const res = await fetch('/api/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suite_id: suiteId, config: currentConfigPayload(), options })
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        alert(data.error || 'Failed to start run');
+        return;
+      }
+      activeRunId = data.run.run_id;
+      document.getElementById('stopBtn').style.display = 'inline-block';
+      document.getElementById('liveLogs').textContent = 'Starting run...';
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(pollActiveRun, 1000);
+      pollActiveRun();
+    }
+
+    async function pollActiveRun() {
+      if (!activeRunId) return;
+      const res = await fetch(`/api/runs/${activeRunId}`);
+      const data = await res.json();
+      if (!data.ok) return;
+      const run = data.run;
+      const logBox = document.getElementById('liveLogs');
+      logBox.textContent = (run.logs || []).join('\n') || 'Running...';
+      logBox.scrollTop = logBox.scrollHeight;
+
+      const badge = document.getElementById('activeRunBadge');
+      badge.textContent = `${run.suite_id}: ${run.status}`;
+      badge.className = 'badge ' + (run.status === 'passed' ? 'ok' : run.status === 'failed' ? 'fail' : 'running');
+
+      if (run.status !== 'running') {
+        clearInterval(pollTimer);
+        pollTimer = null;
+        document.getElementById('stopBtn').style.display = 'none';
+        loadReports();
+      }
+    }
+
+    async function stopActiveRun() {
+      if (!activeRunId) return;
+      await fetch(`/api/runs/${activeRunId}/stop`, { method: 'POST' });
+    }
+
+    async function loadReports() {
+      const res = await fetch('/api/reports');
+      const data = await res.json();
+      const tbody = document.getElementById('reportsBody');
+      tbody.innerHTML = '';
+      for (const r of data.reports) {
+        const tr = document.createElement('tr');
+        const cls = r.status.startsWith('PASS') ? 'ok' : r.status.startsWith('FAIL') ? 'fail' : '';
+        tr.innerHTML = `
+          <td>${r.folder}</td>
+          <td><span class="badge ${cls}">${r.status}</span></td>
+          <td>
+            ${r.has_markdown ? `<a href="#" onclick="previewReport('${r.folder}');return false;">View MD</a> · <a href="/api/reports/${r.folder}/report.md?download=1">Download MD</a>` : ''}
+            ${r.has_json ? ` · <a href="/api/reports/${r.folder}/results.json?download=1">JSON</a>` : ''}
+          </td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function previewReport(folder) {
+      const res = await fetch(`/api/reports/${folder}/report.md?raw=1`);
+      const data = await res.json();
+      document.getElementById('previewCard').style.display = 'block';
+      document.getElementById('previewTitle').textContent = `Report Preview — ${folder}`;
+      document.getElementById('previewContent').textContent = data.content || '';
+    }
+
+    loadConfig();
+    loadScenarios();
+    loadReports();
+  </script>
+</body>
+</html>

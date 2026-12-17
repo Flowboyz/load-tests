@@ -1,0 +1,129 @@
+"""Command-line entry point for konn3ct_local_testing."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from core.config import load_config
+from core.health import preflight_check
+from core.redactor import redact_text
+from core.report_builder import create_run_dir, write_report
+from scenarios import get_scenario, list_scenarios
+
+
+def _build_overrides(args: argparse.Namespace) -> dict:
+    overrides = {}
+    for key in ("env", "frontend_url", "api_url", "signal_domain", "room", "executed_by"):
+        val = getattr(args, key, None)
+        if val is not None:
+            overrides[key] = val
+    if getattr(args, "headed", False):
+        overrides["headed"] = True
+    return overrides
+
+
+def cmd_list() -> int:
+    print("\nAvailable Konn3ct Local Testing Scenarios:\n")
+    for s in list_scenarios():
+        print(f"  - {s['id']:<26} [{s['category']}] {s['name']}")
+        print(f"    {s['description']}")
+    print()
+    return 0
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    cfg = load_config(_build_overrides(args))
+    res = asyncio.run(preflight_check(cfg))
+    print(json.dumps(res, indent=2))
+    return 0 if res["ok"] else 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    scenario = get_scenario(args.suite_id)
+    if not scenario:
+        print(f"Unknown scenario '{args.suite_id}'. Run 'python cli.py list' to see available suites.", file=sys.stderr)
+        return 2
+
+    cfg = load_config(_build_overrides(args))
+    options = dict(scenario.default_options)
+    if args.room:
+        options["room"] = args.room
+    if args.quick:
+        options["quick_mode"] = True
+    if args.bots is not None:
+        options["bots"] = args.bots
+    if args.duration is not None:
+        options["duration_s"] = args.duration
+    if args.ns_mode:
+        options["noise_suppression_modes"] = [m.strip().lower() for m in args.ns_mode.split(",") if m.strip()]
+
+    run_dir: Path = create_run_dir(scenario.id)
+    secrets = [cfg.external_api_key] if cfg.external_api_key else []
+
+    def log_cb(msg: str) -> None:
+        print(redact_text(msg, secrets), flush=True)
+
+    log_cb(f"Starting '{scenario.name}' against env={cfg.env} ({cfg.frontend_url} / {cfg.api_url})")
+    result = asyncio.run(scenario.run(cfg, options, log_cb, run_dir))
+    paths = write_report(run_dir, cfg, scenario.id, scenario.name, result)
+    log_cb(f"Status: {result.get('status')}")
+    log_cb(f"Markdown Report: {paths['markdown_path']}")
+    log_cb(f"JSON Results:    {paths['json_path']}")
+    return 0 if str(result.get("status", "")).startswith("PASS") else 1
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    from dashboard import create_app
+
+    app = create_app()
+    host = args.host
+    port = args.port
+    print(f"Konn3ct Local Testing Dashboard running at http://{host}:{port}", flush=True)
+    app.run(host=host, port=port, debug=False, threaded=True)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Konn3ct Local Developer Testing CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("list", help="List available scenarios")
+
+    for name in ("health", "run"):
+        p = sub.add_parser(name, help="Preflight health check" if name == "health" else "Run a test scenario")
+        if name == "run":
+            p.add_argument("suite_id", help="Scenario ID (run 'list' to see IDs)")
+            p.add_argument("--quick", action="store_true", help="Shorten background/drop wait durations for fast smoke runs")
+            p.add_argument("--bots", type=int, default=None, help="Bot count for local_bot_load")
+            p.add_argument("--duration", type=int, default=None, help="Run duration in seconds for local_bot_load")
+            p.add_argument("--ns-mode", default=None, help="Comma-separated Noise Suppression passes: on,off")
+        p.add_argument("--env", choices=["local", "staging", "custom"], default=None)
+        p.add_argument("--frontend-url", default=None)
+        p.add_argument("--api-url", default=None)
+        p.add_argument("--signal-domain", default=None)
+        p.add_argument("--room", default=None)
+        p.add_argument("--executed-by", default=None)
+        p.add_argument("--headed", action="store_true", help="Show Chromium browser window")
+
+    dp = sub.add_parser("dashboard", help="Launch local Web UI dashboard")
+    dp.add_argument("--host", default="127.0.0.1")
+    dp.add_argument("--port", type=int, default=8090)
+
+    args = parser.parse_args()
+    if args.command == "list":
+        return cmd_list()
+    if args.command == "health":
+        return cmd_health(args)
+    if args.command == "run":
+        return cmd_run(args)
+    if args.command == "dashboard":
+        return cmd_dashboard(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,504 @@
+"""Playwright Chromium diagnostic harness for real WebRTC & AudioRenderer telemetry."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+
+from core.audio_asset import ensure_synthetic_wav
+from core.config import TargetConfig
+from core.redactor import redact_text
+
+MONITOR_INIT_SCRIPT = r"""
+(() => {
+  if (window.__DEV_QA__) return;
+
+  const state = {
+    audioPlayCalls: 0,
+    audioPlayEvents: [],
+    peerConnections: [],
+    audioContexts: [],
+    audioErrors: []
+  };
+
+  // 1. Instrument HTMLMediaElement.prototype.play for AudioRenderer tracking
+  const origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function (...args) {
+    try {
+      const isParticipantAudio = this && this.matches && this.matches('audio[data-participant-audio="true"]');
+      if (isParticipantAudio) {
+        state.audioPlayCalls += 1;
+        state.audioPlayEvents.push({
+          ts: Date.now(),
+          id: this.id || null,
+          pausedBefore: this.paused,
+          muted: this.muted,
+          readyState: this.readyState
+        });
+      }
+    } catch (_) {}
+    const p = origPlay.apply(this, args);
+    if (p && typeof p.catch === 'function') {
+      p.catch((err) => {
+        try {
+          if (this && this.matches && this.matches('audio[data-participant-audio="true"]')) {
+            state.audioErrors.push({
+              ts: Date.now(),
+              name: err?.name || 'PlayError',
+              message: err?.message || String(err)
+            });
+          }
+        } catch (_) {}
+      });
+    }
+    return p;
+  };
+
+  // 2. Track all RTCPeerConnection instances created by the app
+  const OrigPC = window.RTCPeerConnection;
+  if (OrigPC) {
+    const WrappedPC = function (...args) {
+      const pc = new OrigPC(...args);
+      state.peerConnections.push(pc);
+      return pc;
+    };
+    WrappedPC.prototype = OrigPC.prototype;
+    Object.setPrototypeOf(WrappedPC, OrigPC);
+    window.RTCPeerConnection = WrappedPC;
+  }
+
+  // 3. Track AudioContext instances
+  const OrigAC = window.AudioContext || window.webkitAudioContext;
+  if (OrigAC) {
+    const WrappedAC = function (...args) {
+      const ac = new OrigAC(...args);
+      state.audioContexts.push(ac);
+      return ac;
+    };
+    WrappedAC.prototype = OrigAC.prototype;
+    Object.setPrototypeOf(WrappedAC, OrigAC);
+    if (window.AudioContext) window.AudioContext = WrappedAC;
+    if (window.webkitAudioContext) window.webkitAudioContext = WrappedAC;
+  }
+
+  state.resetPlayCounter = () => {
+    state.audioPlayCalls = 0;
+    state.audioPlayEvents = [];
+  };
+
+  window.__DEV_QA__ = state;
+})();
+"""
+
+
+def classify_audio_fault(
+    sender_outbound_delta: int,
+    receiver_inbound_delta: int,
+    receiver_telemetry: Dict[str, Any],
+    sender_telemetry: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Implements the HF001.1 Root-Cause Separation classification rules."""
+    sender_track_state = (sender_telemetry or {}).get("local_audio_track_state")
+    if sender_outbound_delta <= 0 or sender_track_state in ("ended", "muted"):
+        return "Sender Failure (RTC-FM-004)"
+
+    if receiver_inbound_delta <= 0:
+        return "SFU Forwarding Issue"
+
+    audio_els = receiver_telemetry.get("audio_elements") or []
+    ac_states = receiver_telemetry.get("audio_context_states") or []
+    errors = (receiver_telemetry.get("console_errors") or []) + (receiver_telemetry.get("play_errors") or [])
+
+    has_paused_audio = any(bool(el.get("paused")) for el in audio_els) if audio_els else True
+    has_suspended_ac = any(s == "suspended" for s in ac_states)
+    has_play_exception = any(
+        ("NotAllowedError" in str(e) or "AbortError" in str(e)) for e in errors
+    )
+
+    if has_paused_audio or has_suspended_ac or has_play_exception:
+        return "Receiver Playback Suspension (RTC-FM-005)"
+
+    return "Healthy (No Fault)"
+
+
+class BrowserParticipant:
+    """Represents a single Playwright Chromium participant in a Konn3ct room."""
+
+    def __init__(self, name: str, context: BrowserContext, page: Page, config: TargetConfig):
+        self.name = name
+        self.context = context
+        self.page = page
+        self.config = config
+        self.console_errors: List[str] = []
+        self.page_errors: List[str] = []
+        self._cdp = None
+
+        page.on("console", self._on_console)
+        page.on("pageerror", self._on_pageerror)
+
+    def _on_console(self, msg) -> None:
+        if msg.type in ("error", "warning"):
+            txt = msg.text or ""
+            if (
+                msg.type == "error"
+                or "NotAllowedError" in txt
+                or "AbortError" in txt
+                or "AudioContext" in txt
+            ):
+                self.console_errors.append(redact_text(f"[{msg.type}] {txt}"))
+
+    def _on_pageerror(self, err) -> None:
+        self.page_errors.append(redact_text(str(err)))
+
+    async def join_room(self, room_slug: str, email: Optional[str] = None) -> None:
+        join_url = f"{self.config.frontend_url}/join/{room_slug}"
+        await self.page.goto(join_url, wait_until="domcontentloaded", timeout=self.config.timeout_ms)
+
+        name_input = self.page.locator('#join-name, input[placeholder*="name" i]').first
+        invalid_room = self.page.get_by_text("Invalid Room URL").first
+        await name_input.or_(invalid_room).first.wait_for(state="visible", timeout=self.config.timeout_ms)
+        if await invalid_room.count() > 0 and await invalid_room.is_visible():
+            raise RuntimeError(
+                f"Room '{room_slug}' does not exist on {self.config.frontend_url}. "
+                "Enter an existing room slug or use a 'playwright-*' test slug (e.g. 'playwright-dev-test')."
+            )
+
+        await name_input.wait_for(state="visible", timeout=self.config.timeout_ms)
+        await name_input.fill(self.name)
+
+        email_input = self.page.locator('#join-email')
+        if await email_input.count() > 0 and await email_input.first.is_visible():
+            safe_slug = self.name.lower().replace(" ", "-")
+            await email_input.first.fill(email or f"{safe_slug}@qa.konn3ct.test")
+
+        join_btn = self.page.locator('#join-meeting-btn, button:has-text("Join Meeting")').first
+        await join_btn.wait_for(state="visible", timeout=self.config.timeout_ms)
+        await join_btn.click()
+
+        controls = self.page.locator(
+            'button[title="Mute"], button[title="Unmute"], [data-testid="ctrl-mute"], [data-testid="ctrl-unmute"]'
+        ).first
+        await controls.wait_for(state="visible", timeout=self.config.timeout_ms)
+
+    async def is_muted(self) -> Optional[bool]:
+        if await self.page.locator('button[title="Unmute"], [data-testid="ctrl-unmute"]').count() > 0:
+            return True
+        if await self.page.locator('button[title="Mute"], [data-testid="ctrl-mute"]').count() > 0:
+            return False
+        return None
+
+    async def set_muted(self, muted: bool) -> bool:
+        current = await self.is_muted()
+        if current is None or current == muted:
+            return False
+        selector = (
+            'button[title="Mute"], [data-testid="ctrl-mute"]'
+            if muted
+            else 'button[title="Unmute"], [data-testid="ctrl-unmute"]'
+        )
+        btn = self.page.locator(selector).first
+        if await btn.count() > 0 and await btn.is_visible():
+            await btn.click()
+            return True
+        return False
+
+    async def toggle_mute(self) -> bool:
+        btn = self.page.locator(
+            'button[title="Mute"], button[title="Unmute"], [data-testid="ctrl-mute"], [data-testid="ctrl-unmute"]'
+        ).first
+        if await btn.count() > 0 and await btn.is_visible():
+            await btn.click()
+            return True
+        return False
+
+    async def set_noise_suppression(self, enabled: bool) -> Dict[str, Any]:
+        # 1. Try direct runtime client hook exposed by konn3ct_edge
+        direct = await self.page.evaluate(
+            """async (enable) => {
+                const c = window.__KONN3CT_WEBRTC__;
+                if (c && typeof c.setAINoiseSuppression === 'function') {
+                    try {
+                        await c.setAINoiseSuppression(enable);
+                        return { method: 'webrtc_api', applied: true };
+                    } catch (e) {
+                        return { method: 'webrtc_api', applied: false, error: String(e) };
+                    }
+                }
+                return null;
+            }""",
+            enabled,
+        )
+        if direct and direct.get("applied"):
+            return direct
+
+        # 2. UI Settings panel fallback
+        try:
+            more_btn = self.page.locator('button[title="More"], button[aria-label*="More" i], [data-testid="ctrl-more"]').first
+            if await more_btn.count() > 0 and await more_btn.is_visible():
+                await more_btn.click()
+            settings_btn = self.page.locator('button:has-text("Settings"), [data-testid*="settings"]').first
+            if await settings_btn.count() > 0 and await settings_btn.is_visible():
+                await settings_btn.click()
+                label = self.page.locator('text=AI Noise Suppression').first
+                if await label.count() > 0:
+                    checkbox = self.page.locator('input[type="checkbox"]').nth(0)
+                    if await checkbox.count() > 0:
+                        checked = await checkbox.is_checked()
+                        if checked != enabled:
+                            await checkbox.click()
+                        return {"method": "settings_ui", "applied": True}
+        except Exception as exc:
+            return {"method": "settings_ui", "applied": False, "error": str(exc)}
+
+        return {"method": "unavailable", "applied": False, "error": "Noise suppression hook/control not found"}
+
+    async def start_screen_share(self) -> bool:
+        btn = self.page.locator('[data-testid="ctrl-share-screen"], button[title="Share screen"]').first
+        if await btn.count() > 0 and await btn.is_visible():
+            await btn.click()
+            return True
+        return False
+
+    async def stop_screen_share(self) -> bool:
+        btn = self.page.locator('[data-testid="ctrl-stop-sharing"], button[title="Stop sharing"]').first
+        if await btn.count() > 0 and await btn.is_visible():
+            await btn.click()
+            return True
+        return False
+
+    async def trigger_ui_churn(self, messages: List[str]) -> Dict[str, Any]:
+        actions_done: List[str] = []
+        # Open chat & send messages
+        chat_btn = self.page.locator('[data-testid="panel-chat"], button[title="Chat"]').first
+        if await chat_btn.count() > 0 and await chat_btn.is_visible():
+            await chat_btn.click()
+            actions_done.append("open_chat")
+            await self.page.wait_for_timeout(300)
+            chat_input = self.page.locator('input[placeholder*="message" i], textarea[placeholder*="message" i]').first
+            if await chat_input.count() > 0 and await chat_input.is_visible():
+                for msg in messages:
+                    await chat_input.fill(msg)
+                    await chat_input.press("Enter")
+                    await self.page.wait_for_timeout(250)
+                actions_done.append(f"sent_{len(messages)}_chats")
+
+        # Open People panel
+        people_btn = self.page.locator('[data-testid="panel-people"], button[title="People"]').first
+        if await people_btn.count() > 0 and await people_btn.is_visible():
+            await people_btn.click()
+            actions_done.append("open_people")
+            await self.page.wait_for_timeout(300)
+
+        # Raise and lower hand
+        hand_btn = self.page.locator(
+            '[data-testid="ctrl-raise-hand"], [data-testid="ctrl-lower-hand"], button[title="Raise hand"], button[title="Lower hand"]'
+        ).first
+        if await hand_btn.count() > 0 and await hand_btn.is_visible():
+            await hand_btn.click()
+            await self.page.wait_for_timeout(300)
+            await hand_btn.click()
+            actions_done.append("toggle_hand_twice")
+
+        return {"actions": actions_done}
+
+    async def background_tab(self, duration_s: float) -> None:
+        other = await self.context.new_page()
+        try:
+            await other.set_content("<html><body><h3>Background Tab Simulation</h3></body></html>")
+            await other.bring_to_front()
+            await self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'));")
+            await asyncio.sleep(duration_s)
+        finally:
+            await other.close()
+            await self.page.bring_to_front()
+            await self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'));")
+
+    async def simulate_network_drop(self, offline_s: float) -> None:
+        if self._cdp is None:
+            self._cdp = await self.context.new_cdp_session(self.page)
+        await self._cdp.send("Network.enable")
+        await self._cdp.send(
+            "Network.emulateNetworkConditions",
+            {"offline": True, "latency": 0, "downloadThroughput": 0, "uploadThroughput": 0},
+        )
+        await asyncio.sleep(offline_s)
+        await self._cdp.send(
+            "Network.emulateNetworkConditions",
+            {"offline": False, "latency": 20, "downloadThroughput": -1, "uploadThroughput": -1},
+        )
+
+    async def reset_audio_play_counter(self) -> None:
+        await self.page.evaluate("window.__DEV_QA__?.resetPlayCounter?.()")
+
+    async def collect_telemetry(self) -> Dict[str, Any]:
+        raw = await self.page.evaluate(
+            """async () => {
+                const qa = window.__DEV_QA__ || {};
+                let outboundAudioPackets = 0;
+                let outboundAudioBytes = 0;
+                let inboundAudioPackets = 0;
+                let inboundAudioBytes = 0;
+                let inboundAudioLost = 0;
+                let outboundVideoPackets = 0;
+                let inboundVideoPackets = 0;
+
+                const pcs = [];
+                if (Array.isArray(qa.peerConnections)) pcs.push(...qa.peerConnections);
+                const client = window.__KONN3CT_WEBRTC__;
+                if (client?.sendTransport?._handler?._pc) pcs.push(client.sendTransport._handler._pc);
+                if (client?.recvTransport?._handler?._pc) pcs.push(client.recvTransport._handler._pc);
+
+                const seenPCs = Array.from(new Set(pcs.filter(Boolean)));
+                for (const pc of seenPCs) {
+                    if (pc.connectionState === 'closed' || pc.signalingState === 'closed') continue;
+                    try {
+                        const stats = await pc.getStats();
+                        stats.forEach((r) => {
+                            if (r.type === 'outbound-rtp' && (r.kind === 'audio' || r.mediaType === 'audio')) {
+                                outboundAudioPackets += Number(r.packetsSent || 0);
+                                outboundAudioBytes += Number(r.bytesSent || 0);
+                            } else if (r.type === 'inbound-rtp' && (r.kind === 'audio' || r.mediaType === 'audio')) {
+                                inboundAudioPackets += Number(r.packetsReceived || 0);
+                                inboundAudioBytes += Number(r.bytesReceived || 0);
+                                inboundAudioLost += Number(r.packetsLost || 0);
+                            } else if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
+                                outboundVideoPackets += Number(r.packetsSent || 0);
+                            } else if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
+                                inboundVideoPackets += Number(r.packetsReceived || 0);
+                            }
+                        });
+                    } catch (_) {}
+                }
+
+                const audioElements = Array.from(
+                    document.querySelectorAll('audio[data-participant-audio="true"]')
+                ).map((el) => ({
+                    paused: Boolean(el.paused),
+                    muted: Boolean(el.muted),
+                    readyState: Number(el.readyState || 0),
+                    currentTime: Number(el.currentTime || 0),
+                    hasSrcObject: Boolean(el.srcObject)
+                }));
+
+                const acStates = Array.isArray(qa.audioContexts)
+                    ? qa.audioContexts.map((ac) => ac.state)
+                    : [];
+
+                const rawAudioTrack = client?.rawAudioTrack || client?.localAudioTrack;
+                const localAudioTrackState = rawAudioTrack
+                    ? (rawAudioTrack.readyState === 'ended' ? 'ended' : (rawAudioTrack.muted ? 'muted' : 'live'))
+                    : null;
+
+                const meetingCtx = window.__KONN3CT_MEETING__;
+                const speakingLocal = Boolean(
+                    meetingCtx?.participants?.some((p) => (p.isLocal || p.isYou) && p.isSpeaking)
+                );
+
+                return {
+                    pcCount: seenPCs.length,
+                    outboundAudioPackets,
+                    outboundAudioBytes,
+                    inboundAudioPackets,
+                    inboundAudioBytes,
+                    inboundAudioLost,
+                    outboundVideoPackets,
+                    inboundVideoPackets,
+                    audioElements,
+                    audioContextStates: acStates,
+                    audioPlayCalls: Number(qa.audioPlayCalls || 0),
+                    playErrors: Array.isArray(qa.audioErrors) ? qa.audioErrors : [],
+                    localAudioTrackState,
+                    speakingLocal,
+                    desiredMicMuted: client?.getDesiredMicMuted?.() ?? null
+                };
+            }"""
+        )
+
+        return {
+            "pc_count": raw["pcCount"],
+            "outbound_audio_packets": raw["outboundAudioPackets"],
+            "outbound_audio_bytes": raw["outboundAudioBytes"],
+            "inbound_audio_packets": raw["inboundAudioPackets"],
+            "inbound_audio_bytes": raw["inboundAudioBytes"],
+            "inbound_audio_lost": raw["inboundAudioLost"],
+            "outbound_video_packets": raw["outboundVideoPackets"],
+            "inbound_video_packets": raw["inboundVideoPackets"],
+            "audio_elements": raw["audioElements"],
+            "audio_context_states": raw["audioContextStates"],
+            "audio_play_calls": raw["audioPlayCalls"],
+            "play_errors": raw["playErrors"],
+            "local_audio_track_state": raw["localAudioTrackState"],
+            "speaking_local": raw["speakingLocal"],
+            "desired_mic_muted": raw["desiredMicMuted"],
+            "console_errors": list(self.console_errors),
+            "page_errors": list(self.page_errors),
+        }
+
+    async def screenshot(self, path: Path) -> str:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        await self.page.screenshot(path=str(path), full_page=False)
+        return str(path)
+
+
+class BrowserHarness:
+    """Manages Playwright Chromium lifecycle with fake WebRTC media capture."""
+
+    def __init__(self, config: TargetConfig):
+        self.config = config
+        self._pw = None
+        self.browser: Optional[Browser] = None
+        self.contexts: List[BrowserContext] = []
+
+    async def __aenter__(self) -> "BrowserHarness":
+        wav_path = ensure_synthetic_wav()
+        self._pw = await async_playwright().start()
+        args = [
+            "--use-fake-ui-for-media-stream",
+            "--use-fake-device-for-media-stream",
+            f"--use-file-for-fake-audio-capture={wav_path}",
+            "--autoplay-policy=no-user-gesture-required",
+            "--disable-features=WebRtcHideLocalIpsWithMdns",
+            "--auto-select-desktop-capture-source=Entire screen",
+        ]
+        last_err = None
+        for channel in (None, "chrome", "msedge"):
+            try:
+                launch_kwargs: Dict[str, Any] = {"headless": not self.config.headed, "args": args}
+                if channel:
+                    launch_kwargs["channel"] = channel
+                self.browser = await self._pw.chromium.launch(**launch_kwargs)
+                return self
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"Failed to launch Chromium/Chrome/Edge via Playwright: {last_err}")
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+        for ctx in self.contexts:
+            try:
+                await asyncio.wait_for(ctx.close(), timeout=5.0)
+            except Exception:
+                pass
+        if self.browser:
+            try:
+                await asyncio.wait_for(self.browser.close(), timeout=5.0)
+            except Exception:
+                pass
+        if self._pw:
+            try:
+                await asyncio.wait_for(self._pw.stop(), timeout=5.0)
+            except Exception:
+                pass
+
+    async def create_participant(self, name: str) -> BrowserParticipant:
+        assert self.browser is not None
+        ctx = await self.browser.new_context(
+            permissions=["microphone", "camera"],
+            viewport={"width": 1280, "height": 800},
+        )
+        await ctx.add_init_script(MONITOR_INIT_SCRIPT)
+        self.contexts.append(ctx)
+        page = await ctx.new_page()
+        return BrowserParticipant(name=name, context=ctx, page=page, config=self.config)
