@@ -27,7 +27,7 @@ def _build_overrides(args: argparse.Namespace) -> dict:
 
 
 def cmd_list() -> int:
-    print("\nAvailable Konn3ct Local Testing Scenarios:\n")
+    print("\nAvailable Konn3ct Local & QA Testing Scenarios:\n")
     for s in list_scenarios():
         print(f"  - {s['id']:<26} [{s['category']}] {s['name']}")
         print(f"    {s['description']}")
@@ -60,6 +60,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         options["duration_s"] = args.duration
     if args.ns_mode:
         options["noise_suppression_modes"] = [m.strip().lower() for m in args.ns_mode.split(",") if m.strip()]
+    if args.bots_filter:
+        options["bots_filter"] = args.bots_filter
+    if args.soak_minutes is not None:
+        options["soak_minutes"] = args.soak_minutes
 
     run_dir: Path = create_run_dir(scenario.id)
     secrets = [cfg.external_api_key] if cfg.external_api_key else []
@@ -82,13 +86,13 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     app = create_app()
     host = args.host
     port = args.port
-    print(f"Konn3ct Local Testing Dashboard running at http://{host}:{port}", flush=True)
+    print(f"Konn3ct Testing Dashboard running at http://{host}:{port}", flush=True)
     app.run(host=host, port=port, debug=False, threaded=True)
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Konn3ct Local Developer Testing CLI")
+    parser = argparse.ArgumentParser(description="Konn3ct Local & QA Testing CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("list", help="List available scenarios")
@@ -97,10 +101,12 @@ def main() -> int:
         p = sub.add_parser(name, help="Preflight health check" if name == "health" else "Run a test scenario")
         if name == "run":
             p.add_argument("suite_id", help="Scenario ID (run 'list' to see IDs)")
-            p.add_argument("--quick", action="store_true", help="Shorten background/drop wait durations for fast smoke runs")
+            p.add_argument("--quick", action="store_true", help="Shorten wait durations for fast smoke runs")
             p.add_argument("--bots", type=int, default=None, help="Bot count for local_bot_load")
             p.add_argument("--duration", type=int, default=None, help="Run duration in seconds for local_bot_load")
             p.add_argument("--ns-mode", default=None, help="Comma-separated Noise Suppression passes: on,off")
+            p.add_argument("--bots-filter", default=None, help="Filter BOT IDs for anp_network_profiles (e.g. BOT-04,BOT-05,BOT-06)")
+            p.add_argument("--soak-minutes", type=float, default=None, help="Soak duration in minutes for soak_test (BOT-12)")
         p.add_argument("--env", choices=["local", "staging", "custom"], default=None)
         p.add_argument("--frontend-url", default=None)
         p.add_argument("--api-url", default=None)
@@ -109,7 +115,7 @@ def main() -> int:
         p.add_argument("--executed-by", default=None)
         p.add_argument("--headed", action="store_true", help="Show Chromium browser window")
 
-    dp = sub.add_parser("dashboard", help="Launch local Web UI dashboard")
+    dp = sub.add_parser("dashboard", help="Launch Web UI dashboard")
     dp.add_argument("--host", default="127.0.0.1")
     dp.add_argument("--port", type=int, default=8090)
 

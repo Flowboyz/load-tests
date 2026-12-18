@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign In — Konn3ct QA &amp; Developer Testing Portal</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #0b1120;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      background: #111827;
+      border: 1px solid #26324a;
+      border-radius: 12px;
+      padding: 28px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    }
+    h1 { margin: 0 0 6px; font-size: 1.2rem; }
+    p { margin: 0 0 18px; color: #94a3b8; font-size: 0.86rem; }
+    label { display: block; font-size: 0.8rem; color: #94a3b8; margin: 10px 0 4px; }
+    input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid #26324a;
+      background: #0b1120;
+      color: #e2e8f0;
+      font-size: 0.92rem;
+    }
+    button {
+      width: 100%;
+      margin-top: 18px;
+      padding: 10px;
+      border: none;
+      border-radius: 6px;
+      background: #3b82f6;
+      color: #fff;
+      font-weight: 600;
+      font-size: 0.92rem;
+      cursor: pointer;
+    }
+    button:hover { background: #2563eb; }
+    .err {
+      margin-top: 12px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(239, 68, 68, 0.16);
+      color: #fca5a5;
+      font-size: 0.84rem;
+    }
+  </style>
+</head>
+<body>
+  <form class="card" method="POST" action="/login">
+    <h1>Konn3ct QA Testing Portal</h1>
+    <p>Sign in to run WebRTC, ANP, HF001/HF002 &amp; Soak suites.</p>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" required autofocus autocomplete="username" />
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" required autocomplete="current-password" />
+    <button type="submit">Sign In</button>
+  </form>
+</body>
+</html>

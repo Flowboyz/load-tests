@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Konn3ct Local Developer Testing Toolkit</title>
+  <title>Konn3ct QA &amp; Developer Testing Portal</title>
   <style>
     :root {
       --bg: #0b1120;
@@ -16,7 +16,6 @@
       --accent-hover: #2563eb;
       --green: #10b981;
       --red: #ef4444;
-      --amber: #f59e0b;
     }
     * { box-sizing: border-box; }
     body {
@@ -37,16 +36,16 @@
       gap: 12px;
     }
     h1 { margin: 0; font-size: 1.15rem; font-weight: 700; }
-    .subtitle { color: var(--muted); font-size: 0.85rem; }
+    .subtitle { color: var(--muted); font-size: 0.82rem; }
     .container {
-      max-width: 1280px;
+      max-width: 1360px;
       margin: 20px auto;
       padding: 0 20px;
       display: grid;
-      grid-template-columns: 380px 1fr;
+      grid-template-columns: 420px 1fr;
       gap: 20px;
     }
-    @media (max-width: 960px) { .container { grid-template-columns: 1fr; } }
+    @media (max-width: 1020px) { .container { grid-template-columns: 1fr; } }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -54,7 +53,7 @@
       padding: 16px;
       margin-bottom: 16px;
     }
-    .card h2 { margin: 0 0 12px; font-size: 1rem; color: #f8fafc; }
+    .card h2 { margin: 0 0 12px; font-size: 0.98rem; color: #f8fafc; }
     label { display: block; font-size: 0.78rem; color: var(--muted); margin: 8px 0 4px; }
     input, select {
       width: 100%;
@@ -63,7 +62,7 @@
       border: 1px solid var(--border);
       background: var(--bg);
       color: var(--text);
-      font-size: 0.88rem;
+      font-size: 0.86rem;
     }
     .row { display: flex; gap: 10px; align-items: center; }
     .row > * { flex: 1; }
@@ -73,7 +72,7 @@
       border: none;
       cursor: pointer;
       font-weight: 600;
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       background: var(--accent);
       color: #fff;
     }
@@ -119,9 +118,13 @@
     }
     .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 0.84rem; }
     .checkbox-row input { width: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
-    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+    .bot-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+    .bot-chip { display: flex; align-items: center; gap: 4px; font-size: 0.76rem; background: var(--bg); padding: 4px 6px; border-radius: 5px; border: 1px solid var(--border); }
+    .bot-chip input { width: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    th, td { text-align: left; padding: 6px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
+    td input { padding: 4px 6px; font-size: 0.78rem; }
     a { color: #60a5fa; text-decoration: none; }
     a:hover { text-decoration: underline; }
   </style>
@@ -129,10 +132,18 @@
 <body>
   <header>
     <div>
-      <h1>Konn3ct Local Developer Testing Toolkit</h1>
-      <div class="subtitle">Real-browser WebRTC/AudioRenderer diagnostics &amp; local multi-bot suites</div>
+      <h1>Konn3ct QA &amp; Developer Testing Portal</h1>
+      <div class="subtitle">WebRTC Diagnostics · ANP-01..06 &amp; BOT-01..12 · HF001 &amp; HF002.4 Video Recovery · Load Bots</div>
     </div>
-    <div id="healthStatusPill"><span class="badge">Preflight: Not checked</span></div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <span class="badge {{ 'ok' if netem_available else '' }}">
+        {{ 'NetEm: Linux UDP tc active' if netem_available else 'NetEm: CDP Fallback' }}
+      </span>
+      <span id="healthStatusPill"><span class="badge">Preflight: Not checked</span></span>
+      {% if auth_enabled %}
+      <a href="/logout" class="badge" style="color:#fca5a5;">Logout</a>
+      {% endif %}
+    </div>
   </header>
 
   <div class="container">
@@ -147,23 +158,23 @@
         </select>
 
         <label>Frontend URL</label>
-        <input id="frontendUrl" type="text" placeholder="http://localhost:3000" />
+        <input id="frontendUrl" type="text" placeholder="https://meet.konn3ct.net" />
 
         <label>Signaling / API URL</label>
-        <input id="apiUrl" type="text" placeholder="http://localhost:3001" />
+        <input id="apiUrl" type="text" placeholder="https://meetingapi.konn3ct.net" />
 
-        <label>Default Room Slug</label>
-        <input id="roomSlug" type="text" placeholder="playwright-dev-test" />
+        <label>Target Room Slug</label>
+        <input id="roomSlug" type="text" placeholder="testingg" />
         <div class="subtitle" style="margin-top: 4px;">Tip: On Local Dev, any <code>playwright-*</code> slug works automatically; on Staging, use an existing created room slug (e.g. <code>testingg</code>).</div>
 
         <div class="row">
           <div>
             <label>Executed By</label>
-            <input id="executedBy" type="text" placeholder="Developer Name" />
+            <input id="executedBy" type="text" placeholder="QA Engineer" />
           </div>
           <div>
-            <label>Commit SHA (optional)</label>
-            <input id="commitSha" type="text" placeholder="git rev-parse HEAD" />
+            <label>Build / Commit SHA</label>
+            <input id="commitSha" type="text" placeholder="a160cc5" />
           </div>
         </div>
 
@@ -173,7 +184,7 @@
 
         <div class="checkbox-row">
           <input id="headedMode" type="checkbox" />
-          <label for="headedMode" style="margin:0;color:var(--text);">Show browser window (Headed mode)</label>
+          <label for="headedMode" style="margin:0;color:var(--text);">Show browser window (Headed, local desktop only)</label>
         </div>
 
         <div class="row" style="margin-top: 14px;">
@@ -184,21 +195,45 @@
       </div>
 
       <div class="card">
-        <h2>Suite Run Options</h2>
+        <h2>Suite Run Options &amp; BOT Filter</h2>
         <div class="checkbox-row">
           <input id="quickMode" type="checkbox" checked />
-          <label for="quickMode" style="margin:0;color:var(--text);">Quick mode (short waits for fast dev feedback)</label>
+          <label for="quickMode" style="margin:0;color:var(--text);">Quick smoke mode (shorter sample waits)</label>
         </div>
-        <div class="row" style="margin-top:6px;">
+
+        <label style="margin-top:10px;">ANP BOT Filter (for BOT-01..08 Suite)</label>
+        <div style="display:flex;gap:6px;margin-bottom:6px;">
+          <button class="secondary" style="padding:4px 8px;font-size:0.74rem;" onclick="selectBots('all')">All (01-08)</button>
+          <button class="secondary" style="padding:4px 8px;font-size:0.74rem;" onclick="selectBots('p0')">P0 Only (04,05,06)</button>
+          <button class="secondary" style="padding:4px 8px;font-size:0.74rem;" onclick="selectBots('bot05')">BOT-05 Only</button>
+        </div>
+        <div class="bot-grid" id="botGrid"></div>
+
+        <div class="row" style="margin-top:10px;">
           <div>
-            <label>Bot Load Count</label>
+            <label>Soak Minutes (BOT-12)</label>
+            <input id="soakMinutes" type="number" min="1" max="240" value="15" />
+          </div>
+          <div>
+            <label>Load Bots Count</label>
             <input id="botCount" type="number" min="1" max="50" value="5" />
           </div>
           <div>
-            <label>Bot Duration (sec)</label>
+            <label>Bot Duration (s)</label>
             <input id="botDuration" type="number" min="10" max="600" value="30" />
           </div>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:8px;">
+          <h2 style="margin:0;">Editable ANP-01..06 Profiles</h2>
+          <div style="text-align:right;"><button class="secondary" style="padding:4px 8px;font-size:0.75rem;" onclick="resetAnp()">Reset Defaults</button></div>
+        </div>
+        <table>
+          <thead><tr><th>ID</th><th>Down kbps</th><th>Up kbps</th><th>RTT ms</th><th>Loss %</th></tr></thead>
+          <tbody id="anpTableBody"></tbody>
+        </table>
       </div>
     </div>
 
@@ -232,15 +267,65 @@
 
       <div class="card" id="previewCard" style="display:none;">
         <h2 id="previewTitle">Report Preview</h2>
-        <pre id="previewContent" class="logbox" style="height:320px;"></pre>
+        <pre id="previewContent" class="logbox" style="height:340px;"></pre>
       </div>
     </div>
   </div>
 
   <script>
     const PRESETS = {{ presets | tojson }};
+    let currentAnp = {{ default_anp | tojson }};
     let activeRunId = null;
     let pollTimer = null;
+
+    function initBotGrid() {
+      const grid = document.getElementById('botGrid');
+      grid.innerHTML = '';
+      for (let i = 1; i <= 8; i++) {
+        const id = `BOT-0${i}`;
+        const lbl = document.createElement('label');
+        lbl.className = 'bot-chip';
+        lbl.innerHTML = `<input type="checkbox" class="bot-check" value="${id}" checked /> <span>${id}</span>`;
+        grid.appendChild(lbl);
+      }
+    }
+
+    function selectBots(mode) {
+      document.querySelectorAll('.bot-check').forEach(cb => {
+        if (mode === 'all') cb.checked = true;
+        else if (mode === 'p0') cb.checked = ['BOT-04', 'BOT-05', 'BOT-06'].includes(cb.value);
+        else if (mode === 'bot05') cb.checked = cb.value === 'BOT-05';
+      });
+    }
+
+    function renderAnpTable(profiles) {
+      currentAnp = profiles || currentAnp;
+      const tbody = document.getElementById('anpTableBody');
+      tbody.innerHTML = '';
+      for (const key of ['ANP-01', 'ANP-02', 'ANP-03', 'ANP-04', 'ANP-05', 'ANP-06']) {
+        const p = currentAnp[key] || {};
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><strong>${key}</strong><div class="subtitle">${p.name || ''}</div></td>
+          <td><input type="number" data-anp="${key}" data-field="down_kbps" value="${p.down_kbps ?? 1000}" /></td>
+          <td><input type="number" data-anp="${key}" data-field="up_kbps" value="${p.up_kbps ?? 500}" /></td>
+          <td><input type="number" data-anp="${key}" data-field="rtt_ms" value="${p.rtt_ms ?? 50}" /></td>
+          <td><input type="number" step="0.1" data-anp="${key}" data-field="loss_pct" value="${p.loss_pct ?? 0}" /></td>
+        `;
+        tbody.appendChild(tr);
+      }
+    }
+
+    function collectAnpFromTable() {
+      const updated = JSON.parse(JSON.stringify(currentAnp));
+      document.querySelectorAll('[data-anp]').forEach(inp => {
+        const k = inp.getAttribute('data-anp');
+        const f = inp.getAttribute('data-field');
+        updated[k] = updated[k] || {};
+        updated[k][f] = parseFloat(inp.value || '0');
+      });
+      return updated;
+    }
 
     function applyPreset() {
       const env = document.getElementById('envPreset').value;
@@ -258,7 +343,8 @@
         room: document.getElementById('roomSlug').value.trim(),
         executed_by: document.getElementById('executedBy').value.trim(),
         commit_sha: document.getElementById('commitSha').value.trim(),
-        headed: document.getElementById('headedMode').checked
+        headed: document.getElementById('headedMode').checked,
+        anp_profiles: collectAnpFromTable()
       };
       const keyVal = document.getElementById('externalApiKey').value.trim();
       if (keyVal) payload.external_api_key = keyVal;
@@ -279,6 +365,7 @@
       document.getElementById('apiKeyHint').textContent = c.has_external_api_key
         ? `Saved key: ${c.external_api_key_masked}`
         : 'No external API key saved yet.';
+      renderAnpTable(c.anp_profiles);
     }
 
     async function saveConfig() {
@@ -290,11 +377,20 @@
       const data = await res.json();
       const el = document.getElementById('configMsg');
       if (data.ok) {
-        el.textContent = 'Settings saved to config.local.json.';
+        el.textContent = 'Settings & ANP profiles saved.';
         document.getElementById('externalApiKey').value = '';
         await loadConfig();
       } else {
         el.textContent = 'Error: ' + data.error;
+      }
+    }
+
+    async function resetAnp() {
+      const res = await fetch('/api/anp/reset', { method: 'POST' });
+      const data = await res.json();
+      if (data.ok) {
+        renderAnpTable(data.config.anp_profiles);
+        document.getElementById('configMsg').textContent = 'ANP-01..06 reset to defaults.';
       }
     }
 
@@ -336,8 +432,11 @@
     }
 
     async function startScenario(suiteId) {
+      const selectedBots = Array.from(document.querySelectorAll('.bot-check:checked')).map(cb => cb.value);
       const options = {
         quick_mode: document.getElementById('quickMode').checked,
+        selected_bots: selectedBots,
+        soak_minutes: parseFloat(document.getElementById('soakMinutes').value || '15'),
         bots: parseInt(document.getElementById('botCount').value || '5', 10),
         duration_s: parseInt(document.getElementById('botDuration').value || '30', 10)
       };
@@ -414,6 +513,7 @@
       document.getElementById('previewContent').textContent = data.content || '';
     }
 
+    initBotGrid();
     loadConfig();
     loadScenarios();
     loadReports();

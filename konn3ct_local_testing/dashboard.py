@@ -1,27 +1,30 @@
-"""Local Developer Web Dashboard (Flask) for konn3ct_local_testing."""
+"""Local & QA Server Web Dashboard (Flask) for konn3ct_local_testing."""
 
 from __future__ import annotations
 
 import asyncio
 import datetime
+import hmac
 import json
 import os
+import secrets
 import threading
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List
 
-from flask import Flask, jsonify, render_template, request, send_from_directory
+from dotenv import load_dotenv
+from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 
-from core.config import BASE_DIR, PRESETS, load_config, save_local_config
+from core.config import BASE_DIR, ENV_PATH, PRESETS, load_config, save_local_config
 from core.health import preflight_check
+from core.netem_shaper import get_default_anp_copy, is_linux_netem_available
 from core.redactor import redact_text
 from core.report_builder import REPORTS_ROOT, create_run_dir, write_report
 from scenarios import get_scenario, list_scenarios
 
 
 class RunManager:
-    """In-memory runner tracking live local test runs and ring-buffered redacted logs."""
+    """In-memory runner tracking live test runs and ring-buffered redacted logs."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -37,7 +40,7 @@ class RunManager:
         cfg = load_config(config_overrides)
         run_id = uuid.uuid4().hex[:8]
         run_dir = create_run_dir(scenario.id)
-        secrets = [cfg.external_api_key] if cfg.external_api_key else []
+        secret_list = [cfg.external_api_key] if cfg.external_api_key else []
 
         run_record = {
             "run_id": run_id,
@@ -58,12 +61,12 @@ class RunManager:
             self._runs[run_id] = run_record
 
         def log_cb(line: str) -> None:
-            clean = redact_text(line, secrets)
+            clean = redact_text(line, secret_list)
             with self._lock:
                 logs = self._runs[run_id]["logs"]
                 logs.append(clean)
-                if len(logs) > 400:
-                    del logs[: len(logs) - 400]
+                if len(logs) > 500:
+                    del logs[: len(logs) - 500]
 
         def worker() -> None:
             loop = asyncio.new_event_loop()
@@ -84,9 +87,9 @@ class RunManager:
                 except asyncio.CancelledError:
                     with self._lock:
                         self._runs[run_id]["status"] = "stopped"
-                    log_cb("[Dashboard] Run cancelled by developer.")
+                    log_cb("[Dashboard] Run cancelled by user.")
                 except Exception as exc:
-                    err = redact_text(str(exc), secrets)
+                    err = redact_text(str(exc), secret_list)
                     log_cb(f"[Dashboard] Run crashed: {err}")
                     with self._lock:
                         self._runs[run_id]["status"] = "failed"
@@ -133,21 +136,73 @@ class RunManager:
             return dict(r) if r else None
 
 
+def _is_auth_enabled() -> bool:
+    return (os.getenv("DASHBOARD_AUTH_ENABLED") or "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def create_app() -> Flask:
+    if ENV_PATH.exists():
+        load_dotenv(ENV_PATH, override=False)
+
     app = Flask(
         __name__,
         template_folder=str(BASE_DIR / "web" / "templates"),
     )
+    app.secret_key = os.getenv("DASHBOARD_SECRET_KEY") or secrets.token_hex(32)
     runner = RunManager()
+
+    @app.before_request
+    def enforce_auth():
+        if not _is_auth_enabled():
+            return None
+        if request.endpoint in ("login", "logout", "static"):
+            return None
+        if session.get("qa_authed") is True:
+            return None
+        if request.path.startswith("/api/"):
+            return jsonify({"ok": False, "error": "Authentication required"}), 401
+        return redirect(url_for("login"))
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if not _is_auth_enabled():
+            return redirect(url_for("index"))
+        error = None
+        if request.method == "POST":
+            expected_user = os.getenv("DASHBOARD_USERNAME") or "admin"
+            expected_pass = os.getenv("DASHBOARD_PASSWORD") or "adminpass"
+            u = (request.form.get("username") or "").strip()
+            p = request.form.get("password") or ""
+            if hmac.compare_digest(u, expected_user) and hmac.compare_digest(p, expected_pass):
+                session["qa_authed"] = True
+                session["qa_user"] = u
+                return redirect(url_for("index"))
+            error = "Invalid username or password."
+        return render_template("login.html", error=error)
+
+    @app.get("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("login"))
 
     @app.get("/")
     def index():
-        return render_template("index.html", presets=PRESETS)
+        return render_template(
+            "index.html",
+            presets=PRESETS,
+            auth_enabled=_is_auth_enabled(),
+            netem_available=is_linux_netem_available(),
+            default_anp=get_default_anp_copy(),
+        )
 
     @app.get("/api/config")
     def get_config_api():
         cfg = load_config()
-        return jsonify({"config": cfg.to_public_dict(), "presets": PRESETS})
+        return jsonify({
+            "config": cfg.to_public_dict(),
+            "presets": PRESETS,
+            "netem_available": is_linux_netem_available(),
+        })
 
     @app.post("/api/config")
     def save_config_api():
@@ -157,6 +212,11 @@ def create_app() -> Flask:
             return jsonify({"ok": True, "config": cfg.to_public_dict()})
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.post("/api/anp/reset")
+    def reset_anp_api():
+        cfg = save_local_config({"reset_anp_profiles": True})
+        return jsonify({"ok": True, "config": cfg.to_public_dict()})
 
     @app.post("/api/health")
     def health_api():
@@ -218,14 +278,12 @@ def create_app() -> Flask:
                     status = data.get("status", "UNKNOWN")
                 except Exception:
                     pass
-            items.append(
-                {
-                    "folder": folder.name,
-                    "status": status,
-                    "has_markdown": md_file.exists(),
-                    "has_json": json_file.exists(),
-                }
-            )
+            items.append({
+                "folder": folder.name,
+                "status": status,
+                "has_markdown": md_file.exists(),
+                "has_json": json_file.exists(),
+            })
         return jsonify({"reports": items[:50]})
 
     @app.get("/api/reports/<folder>/<path:filename>")
@@ -244,7 +302,10 @@ def create_app() -> Flask:
 
 
 if __name__ == "__main__":
+    if ENV_PATH.exists():
+        load_dotenv(ENV_PATH, override=False)
+    host = os.getenv("DASHBOARD_HOST", "127.0.0.1")
     port = int(os.getenv("DASHBOARD_PORT", "8090"))
     app = create_app()
-    print(f"Konn3ct Local Testing Dashboard listening on http://127.0.0.1:{port}", flush=True)
-    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
+    print(f"Konn3ct Testing Dashboard listening on http://{host}:{port}", flush=True)
+    app.run(host=host, port=port, debug=False, threaded=True)

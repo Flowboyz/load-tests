@@ -149,6 +149,89 @@ def build_generic_markdown(config: TargetConfig, suite_name: str, result: Dict[s
     return "\n".join(lines) + "\n"
 
 
+def build_anp_markdown(config: TargetConfig, result: Dict[str, Any]) -> str:
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "# BOT-01..08 — ANP Network Profiles, BOT-05 Outage & Audio-Only Report",
+        "",
+        f"- **Environment:** `{config.env}` (`{config.frontend_url}` / `{config.api_url}`)",
+        f"- **Commit SHA:** `{config.commit_sha or 'Unspecified'}`",
+        f"- **Room:** `{result.get('room_id', config.room)}`",
+        f"- **Network Shaping Mode:** `{result.get('shaping_mode', 'cdp_fallback')}`",
+        f"- **Timestamp:** {now_str}",
+        f"- **Overall Status:** **{result.get('status', 'UNKNOWN')}**",
+        "",
+        "## BOT Summary",
+        "",
+        "| Bot ID | Profile / Feature | Priority | Mode | Status | Details |",
+        "|---|---|---|---|---|---|",
+    ]
+    for r in result.get("bot_results", []):
+        lines.append(f"| {r.get('bot_id')} | {r.get('profile')} | {r.get('priority')} | {r.get('mode')} | {r.get('status')} | {r.get('detail')} |")
+
+    outages = result.get("outage_results") or []
+    if outages:
+        lines.extend([
+            "",
+            "## BOT-05 Independent Outage Recovery Breakdown",
+            "",
+            "| Outage | Status | Signaling OK | Producer Restored | Inbound Audio + | Playback / Fault | Retry Clicked | Duplicates |",
+            "|---|---|---|---|---|---|---|---|",
+        ])
+        for o in outages:
+            lines.append(
+                f"| {o['duration_s']}s | {o['status']} | {o['signaling_ok']} | {o['producer_ok']} | +{o['rx_packets_delta']} | {o['playback_fault']} | {o['retry_clicked']} | {o['duplicates']} |"
+            )
+
+    lines.extend(["", "---", "", "*KV12-11 PII & credential redaction applied.*"])
+    return "\n".join(lines) + "\n"
+
+
+def build_hf002_markdown(config: TargetConfig, result: Dict[str, Any]) -> str:
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "# HF002.4 + BOT-09..11 — Video Recovery & Bounded PLI Report",
+        "",
+        f"- **Environment:** `{config.env}` (`{config.frontend_url}` / `{config.api_url}`)",
+        f"- **Commit SHA:** `{config.commit_sha or 'Unspecified'}`",
+        f"- **Room:** `{result.get('room_id', config.room)}`",
+        f"- **Network Shaping Mode:** `{result.get('shaping_mode', 'cdp_fallback')}`",
+        f"- **Timestamp:** {now_str}",
+        f"- **Overall Status:** **{result.get('status', 'UNKNOWN')}**",
+        "",
+        "## HF002.4 Test Matrix",
+        "",
+        "| Test | Status | Verification Evidence |",
+        "|---|---|---|",
+    ]
+    for r in result.get("rows", []):
+        lines.append(f"| {r.get('test')} | {r.get('status')} | {r.get('detail')} |")
+
+    lines.extend(["", "---", "", "> **Governance Notice (`DEC-005`):** Automated telemetry complements human QA verification and does not replace Independent QA (`GOV-006`)."])
+    return "\n".join(lines) + "\n"
+
+
+def build_soak_markdown(config: TargetConfig, result: Dict[str, Any]) -> str:
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = [
+        "# BOT-12 — Long-Running Media Stability Soak Report",
+        "",
+        f"- **Environment:** `{config.env}` (`{config.frontend_url}`)",
+        f"- **Room:** `{result.get('room_id', config.room)}`",
+        f"- **Duration:** {result.get('soak_minutes', 0)} min",
+        f"- **Timestamp:** {now_str}",
+        f"- **Overall Status:** **{result.get('status', 'UNKNOWN')}**",
+        "",
+        "| # | Time | Audio + | Video + | Frames + | Fault | Duplicates | Errors |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for s in result.get("samples", []):
+        lines.append(
+            f"| {s['tick']} | {s['ts']} | +{s['rx_audio_delta']} | +{s['rx_video_delta']} | +{s['frames_decoded_delta']} | {s['fault']} | {s['duplicates']} | {s['console_errors']} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def write_report(run_dir: Path, config: TargetConfig, suite_id: str, suite_name: str, result: Dict[str, Any]) -> Dict[str, str]:
     secrets = _secret_list(config)
     redacted_result = redact_obj(result, extra_secrets=secrets)
@@ -158,6 +241,12 @@ def write_report(run_dir: Path, config: TargetConfig, suite_id: str, suite_name:
 
     if suite_id == "hf001_two_party_audio" and "matrix" in redacted_result:
         md_raw = build_hf001_markdown(config, redacted_result)
+    elif suite_id == "anp_network_profiles" and "bot_results" in redacted_result:
+        md_raw = build_anp_markdown(config, redacted_result)
+    elif suite_id == "hf002_video_recovery" and "rows" in redacted_result:
+        md_raw = build_hf002_markdown(config, redacted_result)
+    elif suite_id == "soak_test" and "samples" in redacted_result:
+        md_raw = build_soak_markdown(config, redacted_result)
     else:
         md_raw = build_generic_markdown(config, suite_name, redacted_result)
 

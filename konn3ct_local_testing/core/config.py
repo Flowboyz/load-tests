@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+
+from core.netem_shaper import get_default_anp_copy
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 LOCAL_CONFIG_PATH = BASE_DIR / "config.local.json"
@@ -67,6 +69,8 @@ class TargetConfig:
     executed_by: str = "Local Developer"
     commit_sha: str = ""
     deploy_ref: str = ""
+    enable_linux_netem: bool = True
+    anp_profiles: Dict[str, Dict[str, Any]] = field(default_factory=get_default_anp_copy)
 
     def validate(self) -> "TargetConfig":
         self.env = (self.env or "local").strip().lower()
@@ -141,11 +145,19 @@ def load_config(overrides: Optional[Dict[str, Any]] = None) -> TargetConfig:
         "executed_by": os.getenv("EXECUTED_BY") or "Local Developer",
         "commit_sha": os.getenv("COMMIT_SHA") or "",
         "deploy_ref": os.getenv("DEPLOY_REF") or "",
+        "enable_linux_netem": _parse_bool(os.getenv("ENABLE_LINUX_NETEM"), True),
+        "anp_profiles": get_default_anp_copy(),
     }
 
     local_data = _read_local_json()
     for k, v in local_data.items():
-        if v is not None and v != "":
+        if k == "anp_profiles" and isinstance(v, dict):
+            base_anp = get_default_anp_copy()
+            for pk, pv in v.items():
+                if isinstance(pv, dict):
+                    base_anp[pk] = {**base_anp.get(pk, {}), **pv}
+            merged["anp_profiles"] = base_anp
+        elif v is not None and v != "":
             merged[k] = v
 
     if overrides:
@@ -163,6 +175,13 @@ def load_config(overrides: Optional[Dict[str, Any]] = None) -> TargetConfig:
                 merged["signal_domain"] = PRESETS[ovr_env_l]["signal_domain"]
         for k, v in clean_ovr.items():
             if k == "external_api_key" and v == "":
+                continue
+            if k == "anp_profiles" and isinstance(v, dict):
+                base_anp = get_default_anp_copy()
+                for pk, pv in v.items():
+                    if isinstance(pv, dict):
+                        base_anp[pk] = {**base_anp.get(pk, {}), **pv}
+                merged["anp_profiles"] = base_anp
                 continue
             merged[k] = v
 
@@ -182,6 +201,8 @@ def load_config(overrides: Optional[Dict[str, Any]] = None) -> TargetConfig:
         executed_by=str(merged.get("executed_by", "Local Developer")),
         commit_sha=str(merged.get("commit_sha", "")),
         deploy_ref=str(merged.get("deploy_ref", "")),
+        enable_linux_netem=_parse_bool(merged.get("enable_linux_netem"), True),
+        anp_profiles=merged.get("anp_profiles") or get_default_anp_copy(),
     )
     return cfg.validate()
 
@@ -201,8 +222,14 @@ def save_local_config(data: Dict[str, Any]) -> TargetConfig:
         "executed_by",
         "commit_sha",
         "deploy_ref",
+        "enable_linux_netem",
+        "anp_profiles",
     }
     updates = {k: v for k, v in data.items() if k in allowed_fields and v is not None}
+
+    if data.get("reset_anp_profiles"):
+        existing.pop("anp_profiles", None)
+        updates["anp_profiles"] = get_default_anp_copy()
 
     if "api_url" in updates and "signal_domain" not in updates:
         updates["signal_domain"] = derive_signal_domain(str(updates["api_url"]))

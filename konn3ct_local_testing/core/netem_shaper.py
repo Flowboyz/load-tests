@@ -1,0 +1,331 @@
+"""True WebRTC UDP/TCP network shaper using isolated Linux ip netns + tc netem, with CDP fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import os
+import shutil
+import socket
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import aiohttp
+
+
+def _cmd(args: List[str], check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True, check=check)
+
+
+def is_linux_netem_available() -> bool:
+    """Returns True when running on Linux as root with ip and tc installed."""
+    if os.name != "posix":
+        return False
+    try:
+        if os.geteuid() != 0:
+            return False
+    except AttributeError:
+        return False
+    return bool(shutil.which("ip") and shutil.which("tc") and shutil.which("iptables"))
+
+
+def _pick_free_port(bind_ip: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("0.0.0.0", 0))
+        return int(s.getsockname()[1])
+
+
+def _default_uplink_iface() -> str:
+    res = _cmd(["ip", "route", "show", "default"], check=False)
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if "dev" in parts:
+            idx = parts.index("dev")
+            if idx + 1 < len(parts):
+                return parts[idx + 1]
+    return "eth0"
+
+
+class NetemShaper:
+    """Isolates a Playwright browser in a Linux network namespace for real WebRTC UDP shaping."""
+
+    # Class-level counter to allocate unique /24 subnets (10.201.<oct>.0/24)
+    _next_octet = 10
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.requested_netem = enabled
+        self.use_netem = enabled and is_linux_netem_available()
+        self.mode = "linux_netem" if self.use_netem else "cdp_fallback"
+
+        self.uid = uuid.uuid4().hex[:6]
+        self.ns_name = f"qa_ns_{self.uid}"
+        self.veth_host = f"vh_{self.uid}"
+        self.veth_ns = f"vn_{self.uid}"
+
+        oct_val = NetemShaper._next_octet
+        NetemShaper._next_octet = 10 + ((NetemShaper._next_octet - 9) % 230)
+        self.subnet_cidr = f"10.201.{oct_val}.0/24"
+        self.host_ip = f"10.201.{oct_val}.1"
+        self.ns_ip = f"10.201.{oct_val}.2"
+        self.wan_iface = ""
+
+        self._netns_dir = Path(f"/etc/netns/{self.ns_name}")
+        self._browser_proc: Optional[subprocess.Popen] = None
+        self._cdp_session = None
+        self._setup_done = False
+
+    def setup_namespace(self) -> None:
+        """Creates isolated network namespace, veth pair, NAT, and PRIO/netem qdiscs."""
+        if not self.use_netem or self._setup_done:
+            return
+
+        self.wan_iface = _default_uplink_iface()
+
+        # Enable IPv4 forwarding safely
+        _cmd(["sysctl", "-w", "net.ipv4.ip_forward=1"], check=False)
+
+        # Create netns + DNS
+        _cmd(["ip", "netns", "add", self.ns_name])
+        self._netns_dir.mkdir(parents=True, exist_ok=True)
+        (self._netns_dir / "resolv.conf").write_text("nameserver 8.8.8.8\nnameserver 1.1.1.1\n", encoding="utf-8")
+
+        # Create veth pair and assign IPs
+        _cmd(["ip", "link", "add", self.veth_host, "type", "veth", "peer", "name", self.veth_ns])
+        _cmd(["ip", "link", "set", self.veth_ns, "netns", self.ns_name])
+
+        _cmd(["ip", "addr", "add", f"{self.host_ip}/24", "dev", self.veth_host])
+        _cmd(["ip", "link", "set", self.veth_host, "up"])
+
+        _cmd(["ip", "netns", "exec", self.ns_name, "ip", "link", "set", "lo", "up"])
+        _cmd(["ip", "netns", "exec", self.ns_name, "ip", "addr", "add", f"{self.ns_ip}/24", "dev", self.veth_ns])
+        _cmd(["ip", "netns", "exec", self.ns_name, "ip", "link", "set", self.veth_ns, "up"])
+        _cmd(["ip", "netns", "exec", self.ns_name, "ip", "route", "add", "default", "via", self.host_ip])
+
+        # Scoped NAT + FORWARD rules ONLY for this namespace's subnet
+        _cmd(["iptables", "-t", "nat", "-A", "POSTROUTING", "-s", self.subnet_cidr, "-o", self.wan_iface, "-j", "MASQUERADE"])
+        _cmd(["iptables", "-I", "FORWARD", "1", "-i", self.veth_host, "-o", self.wan_iface, "-j", "ACCEPT"])
+        _cmd(["iptables", "-I", "FORWARD", "1", "-i", self.wan_iface, "-o", self.veth_host, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"])
+
+        # Install 2-band prio qdiscs so CDP traffic (to/from host_ip) bypasses shaping (band 1)
+        # while all external TCP + WebRTC UDP traffic uses band 2 (1:2 -> handle 20:)
+        # Host side (downlink to browser)
+        _cmd(["tc", "qdisc", "add", "dev", self.veth_host, "root", "handle", "1:", "prio", "bands", "3", "priomap", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"])
+        _cmd(["tc", "qdisc", "add", "dev", self.veth_host, "parent", "1:1", "handle", "10:", "pfifo"])
+        _cmd(["tc", "qdisc", "add", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"])
+        _cmd(["tc", "filter", "add", "dev", self.veth_host, "protocol", "ip", "parent", "1:0", "prio", "1", "u32", "match", "ip", "src", f"{self.host_ip}/32", "flowid", "1:1"])
+
+        # Namespace side (uplink from browser)
+        _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "add", "dev", self.veth_ns, "root", "handle", "1:", "prio", "bands", "3", "priomap", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"])
+        _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "add", "dev", self.veth_ns, "parent", "1:1", "handle", "10:", "pfifo"])
+        _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "add", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"])
+        _cmd(["ip", "netns", "exec", self.ns_name, "tc", "filter", "add", "dev", self.veth_ns, "protocol", "ip", "parent", "1:0", "prio", "1", "u32", "match", "ip", "dst", f"{self.host_ip}/32", "flowid", "1:1"])
+
+        self._setup_done = True
+
+    async def launch_browser_in_netns(self, playwright_obj, launch_args: List[str], headed: bool = False):
+        """Launches Chromium inside the isolated Linux netns and connects Playwright via CDP."""
+        self.setup_namespace()
+        cdp_port = _pick_free_port(self.ns_ip)
+
+        exe_path = playwright_obj.chromium.executable_path
+        if not exe_path or not os.path.exists(exe_path):
+            for cand in ("google-chrome", "chromium", "chromium-browser"):
+                found = shutil.which(cand)
+                if found:
+                    exe_path = found
+                    break
+        if not exe_path:
+            raise RuntimeError("No Chromium/Chrome executable found for NetemShaper")
+
+        user_data_dir = f"/tmp/qa_chrome_{self.uid}"
+        os.makedirs(user_data_dir, exist_ok=True)
+
+        chrome_cmd = [
+            "ip",
+            "netns",
+            "exec",
+            self.ns_name,
+            exe_path,
+            f"--remote-debugging-address={self.ns_ip}",
+            f"--remote-debugging-port={cdp_port}",
+            f"--user-data-dir={user_data_dir}",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        if not headed:
+            chrome_cmd.append("--headless=new")
+        chrome_cmd.extend(launch_args)
+        chrome_cmd.append("about:blank")
+
+        self._browser_proc = subprocess.Popen(
+            chrome_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # Wait until CDP HTTP endpoint inside netns is listening
+        cdp_url = f"http://{self.ns_ip}:{cdp_port}"
+        deadline = time.time() + 15.0
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5)) as sess:
+            while time.time() < deadline:
+                if self._browser_proc.poll() is not None:
+                    raise RuntimeError(f"Chromium inside netns {self.ns_name} exited prematurely ({self._browser_proc.returncode})")
+                try:
+                    async with sess.get(f"{cdp_url}/json/version") as resp:
+                        if resp.status == 200:
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.2)
+            else:
+                raise RuntimeError(f"Timed out waiting for Chromium CDP endpoint at {cdp_url}")
+
+        browser = await playwright_obj.chromium.connect_over_cdp(cdp_url)
+        return browser
+
+    def attach_cdp_fallback(self, cdp_session) -> None:
+        self._cdp_session = cdp_session
+
+    async def apply_profile(self, profile: Dict[str, Any]) -> Dict[str, Any]:
+        """Applies ANP bandwidth, RTT delay, jitter, and packet loss."""
+        down_kbps = int(profile.get("down_kbps", 25000))
+        up_kbps = int(profile.get("up_kbps", 10000))
+        rtt_ms = float(profile.get("rtt_ms", 20))
+        jitter_ms = float(profile.get("jitter_ms", 3))
+        loss_pct = float(profile.get("loss_pct", 0.0))
+
+        if self.use_netem:
+            half_delay = max(0.0, rtt_ms / 2.0)
+            half_jitter = max(0.0, jitter_ms / 2.0)
+
+            down_cmd = [
+                "tc", "qdisc", "change", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem",
+                "delay", f"{half_delay:.1f}ms", f"{half_jitter:.1f}ms", "rate", f"{down_kbps}kbit",
+            ]
+            up_cmd = [
+                "ip", "netns", "exec", self.ns_name,
+                "tc", "qdisc", "change", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem",
+                "delay", f"{half_delay:.1f}ms", f"{half_jitter:.1f}ms", "rate", f"{up_kbps}kbit",
+            ]
+            if loss_pct > 0:
+                down_cmd.extend(["loss", f"{loss_pct:.2f}%"])
+                up_cmd.extend(["loss", f"{loss_pct:.2f}%"])
+
+            _cmd(down_cmd)
+            _cmd(up_cmd)
+            return {
+                "mode": "linux_netem",
+                "down_kbps": down_kbps,
+                "up_kbps": up_kbps,
+                "rtt_ms": rtt_ms,
+                "jitter_ms": jitter_ms,
+                "loss_pct": loss_pct,
+            }
+
+        if self._cdp_session is not None:
+            await self._cdp_session.send("Network.enable")
+            await self._cdp_session.send(
+                "Network.emulateNetworkConditions",
+                {
+                    "offline": False,
+                    "latency": rtt_ms,
+                    "downloadThroughput": int(down_kbps * 1000 / 8),
+                    "uploadThroughput": int(up_kbps * 1000 / 8),
+                },
+            )
+        return {"mode": "cdp_fallback", "down_kbps": down_kbps, "up_kbps": up_kbps, "rtt_ms": rtt_ms, "loss_pct": loss_pct}
+
+    async def clear_shaping(self) -> None:
+        """Restores full unshaped network conditions."""
+        if self.use_netem and self._setup_done:
+            _cmd(["tc", "qdisc", "change", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=False)
+            _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "change", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=False)
+            return
+
+        if self._cdp_session is not None:
+            await self._cdp_session.send(
+                "Network.emulateNetworkConditions",
+                {"offline": False, "latency": 10, "downloadThroughput": -1, "uploadThroughput": -1},
+            )
+
+    async def blackout(self, duration_s: float) -> str:
+        """Drops 100% of WebRTC UDP + signaling TCP traffic (keeping CDP alive) for duration_s."""
+        if self.use_netem and self._setup_done:
+            # Drop all external packets inside the namespace while allowing host CDP IP (self.host_ip)
+            rules_add = [
+                ["ip", "netns", "exec", self.ns_name, "iptables", "-I", "INPUT", "1", "!", "-s", self.host_ip, "-j", "DROP"],
+                ["ip", "netns", "exec", self.ns_name, "iptables", "-I", "OUTPUT", "1", "!", "-d", self.host_ip, "-j", "DROP"],
+            ]
+            rules_del = [
+                ["ip", "netns", "exec", self.ns_name, "iptables", "-D", "INPUT", "!", "-s", self.host_ip, "-j", "DROP"],
+                ["ip", "netns", "exec", self.ns_name, "iptables", "-D", "OUTPUT", "!", "-d", self.host_ip, "-j", "DROP"],
+            ]
+            for r in rules_add:
+                _cmd(r)
+            try:
+                await asyncio.sleep(duration_s)
+            finally:
+                for r in rules_del:
+                    _cmd(r, check=False)
+            return "linux_netem"
+
+        if self._cdp_session is not None:
+            await self._cdp_session.send("Network.enable")
+            await self._cdp_session.send(
+                "Network.emulateNetworkConditions",
+                {"offline": True, "latency": 0, "downloadThroughput": 0, "uploadThroughput": 0},
+            )
+            try:
+                await asyncio.sleep(duration_s)
+            finally:
+                await self._cdp_session.send(
+                    "Network.emulateNetworkConditions",
+                    {"offline": False, "latency": 20, "downloadThroughput": -1, "uploadThroughput": -1},
+                )
+        else:
+            await asyncio.sleep(duration_s)
+        return "cdp_fallback"
+
+    def cleanup(self) -> None:
+        if self._browser_proc is not None:
+            try:
+                self._browser_proc.terminate()
+                self._browser_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._browser_proc.kill()
+                except Exception:
+                    pass
+            self._browser_proc = None
+
+        if self.use_netem and self._setup_done:
+            if self.wan_iface:
+                _cmd(["iptables", "-t", "nat", "-D", "POSTROUTING", "-s", self.subnet_cidr, "-o", self.wan_iface, "-j", "MASQUERADE"], check=False)
+                _cmd(["iptables", "-D", "FORWARD", "-i", self.veth_host, "-o", self.wan_iface, "-j", "ACCEPT"], check=False)
+                _cmd(["iptables", "-D", "FORWARD", "-i", self.wan_iface, "-o", self.veth_host, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"], check=False)
+            _cmd(["ip", "link", "del", self.veth_host], check=False)
+            _cmd(["ip", "netns", "del", self.ns_name], check=False)
+            try:
+                shutil.rmtree(self._netns_dir, ignore_errors=True)
+                shutil.rmtree(f"/tmp/qa_chrome_{self.uid}", ignore_errors=True)
+            except Exception:
+                pass
+            self._setup_done = False
+
+
+def get_default_anp_copy() -> Dict[str, Dict[str, Any]]:
+    return copy.deepcopy(
+        {
+            "ANP-01": {"name": "Strong", "down_kbps": 25000, "up_kbps": 10000, "rtt_ms": 20, "jitter_ms": 3, "loss_pct": 0.0},
+            "ANP-02": {"name": "Good", "down_kbps": 5000, "up_kbps": 2500, "rtt_ms": 60, "jitter_ms": 10, "loss_pct": 0.5},
+            "ANP-03": {"name": "Constrained", "down_kbps": 1000, "up_kbps": 600, "rtt_ms": 160, "jitter_ms": 30, "loss_pct": 3.0},
+            "ANP-04": {"name": "Poor", "down_kbps": 350, "up_kbps": 220, "rtt_ms": 340, "jitter_ms": 70, "loss_pct": 9.0},
+            "ANP-05": {"name": "Intermittent", "down_kbps": 15000, "up_kbps": 6000, "rtt_ms": 30, "jitter_ms": 5, "loss_pct": 0.0, "outage_durations": [5, 10, 15, 20]},
+            "ANP-06": {"name": "Extreme", "down_kbps": 96, "up_kbps": 64, "rtt_ms": 650, "jitter_ms": 140, "loss_pct": 18.0},
+        }
+    )

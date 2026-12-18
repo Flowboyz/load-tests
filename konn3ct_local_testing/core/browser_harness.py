@@ -10,6 +10,7 @@ from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 
 from core.audio_asset import ensure_synthetic_wav
 from core.config import TargetConfig
+from core.netem_shaper import NetemShaper, is_linux_netem_available
 from core.redactor import redact_text
 
 MONITOR_INIT_SCRIPT = r"""
@@ -21,7 +22,8 @@ MONITOR_INIT_SCRIPT = r"""
     audioPlayEvents: [],
     peerConnections: [],
     audioContexts: [],
-    audioErrors: []
+    audioErrors: [],
+    wsRecoveryEvents: []
   };
 
   // 1. Instrument HTMLMediaElement.prototype.play for AudioRenderer tracking
@@ -89,6 +91,28 @@ MONITOR_INIT_SCRIPT = r"""
     state.audioPlayEvents = [];
   };
 
+  state.resetRecoveryEvents = () => {
+    state.wsRecoveryEvents = [];
+  };
+
+  // 4. Spy on WebSocket.send for bounded PLI / keyframe / recovery telemetry
+  const OrigWS = window.WebSocket;
+  if (OrigWS && OrigWS.prototype && OrigWS.prototype.send) {
+    const origSend = OrigWS.prototype.send;
+    OrigWS.prototype.send = function (data, ...rest) {
+      try {
+        if (typeof data === 'string' && data.startsWith('{')) {
+          const parsed = JSON.parse(data);
+          const mtype = String(parsed.type || '');
+          if (/(pli|keyframe|recover|restartice|resume|requestkeyframe)/i.test(mtype)) {
+            state.wsRecoveryEvents.push({ ts: Date.now(), type: mtype });
+          }
+        }
+      } catch (_) {}
+      return origSend.call(this, data, ...rest);
+    };
+  }
+
   window.__DEV_QA__ = state;
 })();
 """
@@ -127,11 +151,12 @@ def classify_audio_fault(
 class BrowserParticipant:
     """Represents a single Playwright Chromium participant in a Konn3ct room."""
 
-    def __init__(self, name: str, context: BrowserContext, page: Page, config: TargetConfig):
+    def __init__(self, name: str, context: BrowserContext, page: Page, config: TargetConfig, shaper: Optional[NetemShaper] = None):
         self.name = name
         self.context = context
         self.page = page
         self.config = config
+        self.shaper = shaper
         self.console_errors: List[str] = []
         self.page_errors: List[str] = []
         self._cdp = None
@@ -316,22 +341,126 @@ class BrowserParticipant:
             await self.page.bring_to_front()
             await self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'));")
 
-    async def simulate_network_drop(self, offline_s: float) -> None:
+    async def _ensure_cdp(self):
         if self._cdp is None:
             self._cdp = await self.context.new_cdp_session(self.page)
-        await self._cdp.send("Network.enable")
-        await self._cdp.send(
+            if self.shaper is not None and not self.shaper.use_netem:
+                self.shaper.attach_cdp_fallback(self._cdp)
+        return self._cdp
+
+    async def apply_network_profile(self, profile: Dict[str, Any]) -> Dict[str, Any]:
+        if self.shaper is not None:
+            if not self.shaper.use_netem:
+                await self._ensure_cdp()
+            return await self.shaper.apply_profile(profile)
+        cdp = await self._ensure_cdp()
+        sh = NetemShaper(enabled=False)
+        sh.attach_cdp_fallback(cdp)
+        return await sh.apply_profile(profile)
+
+    async def clear_network_profile(self) -> None:
+        if self.shaper is not None:
+            if not self.shaper.use_netem:
+                await self._ensure_cdp()
+            await self.shaper.clear_shaping()
+            return
+        if self._cdp is not None:
+            await self._cdp.send(
+                "Network.emulateNetworkConditions",
+                {"offline": False, "latency": 10, "downloadThroughput": -1, "uploadThroughput": -1},
+            )
+
+    async def simulate_network_drop(self, offline_s: float) -> str:
+        if self.shaper is not None:
+            if not self.shaper.use_netem:
+                await self._ensure_cdp()
+            return await self.shaper.blackout(offline_s)
+        cdp = await self._ensure_cdp()
+        await cdp.send("Network.enable")
+        await cdp.send(
             "Network.emulateNetworkConditions",
             {"offline": True, "latency": 0, "downloadThroughput": 0, "uploadThroughput": 0},
         )
         await asyncio.sleep(offline_s)
-        await self._cdp.send(
+        await cdp.send(
             "Network.emulateNetworkConditions",
             {"offline": False, "latency": 20, "downloadThroughput": -1, "uploadThroughput": -1},
         )
+        return "cdp_fallback"
 
     async def reset_audio_play_counter(self) -> None:
         await self.page.evaluate("window.__DEV_QA__?.resetPlayCounter?.()")
+
+    async def reset_recovery_events(self) -> None:
+        await self.page.evaluate("window.__DEV_QA__?.resetRecoveryEvents?.()")
+
+    async def set_camera(self, enabled: bool) -> bool:
+        sel = (
+            'button[title*="Turn off camera" i], [data-testid="ctrl-turn-off-camera"]'
+            if not enabled
+            else 'button[title*="Turn on camera" i], [data-testid="ctrl-turn-on-camera"]'
+        )
+        btn = self.page.locator(sel).first
+        if await btn.count() > 0 and await btn.is_visible():
+            await btn.click()
+            return True
+        return False
+
+    async def detect_audio_only_notice(self) -> Dict[str, Any]:
+        return await self.page.evaluate(
+            """() => {
+                const body = (document.body?.innerText || '');
+                const hasBanner = /audio[- ]only|low[- ]data mode|video (disabled|suppressed|paused) due to poor/i.test(body);
+                const restoreBtn = Array.from(document.querySelectorAll('button')).find(b => /restore video/i.test(b.innerText || ''));
+                const dismissBtn = Array.from(document.querySelectorAll('button')).find(b => /dismiss/i.test(b.innerText || '') || /dismiss audio/i.test(b.getAttribute('aria-label') || ''));
+                const meetingCtx = window.__KONN3CT_MEETING__;
+                const audioOnlyFlag = Boolean(window.__KONN3CT_WEBRTC__?.isAudioOnlyMode || meetingCtx?.isAudioOnlyMode);
+                return {
+                    hasBanner: hasBanner || audioOnlyFlag,
+                    hasRestoreButton: Boolean(restoreBtn && restoreBtn.offsetParent !== null),
+                    hasDismissButton: Boolean(dismissBtn && dismissBtn.offsetParent !== null),
+                    audioOnlyFlag
+                };
+            }"""
+        )
+
+    async def dismiss_audio_only_notice(self) -> bool:
+        btn = self.page.locator('button:has-text("Dismiss"), button[aria-label*="Dismiss audio" i]').first
+        if await btn.count() > 0 and await btn.is_visible():
+            await btn.click()
+            return True
+        return False
+
+    async def click_restore_video(self) -> bool:
+        btn = self.page.locator('button:has-text("Restore Video"), button:has-text("Restore video")').first
+        if await btn.count() > 0 and await btn.is_visible():
+            await btn.click()
+            return True
+        return False
+
+    async def click_retry_connection(self) -> bool:
+        btn = self.page.locator('button:has-text("Retry Connection")').first
+        if await btn.count() > 0 and await btn.is_visible():
+            await btn.click()
+            return True
+        return False
+
+    async def get_participant_roster_check(self) -> Dict[str, Any]:
+        return await self.page.evaluate(
+            """() => {
+                const ctx = window.__KONN3CT_MEETING__;
+                const parts = Array.isArray(ctx?.participants) ? ctx.participants : [];
+                const names = parts.map(p => (p.name || '').trim()).filter(Boolean);
+                const ids = parts.map(p => p.participantId || p.id).filter(Boolean);
+                return {
+                    count: parts.length,
+                    uniqueIds: new Set(ids).size,
+                    duplicateIds: ids.length - new Set(ids).size,
+                    duplicateNames: names.length - new Set(names).size,
+                    hasLocalAudioProducer: Boolean(window.__KONN3CT_WEBRTC__?.localAudioProducer && !window.__KONN3CT_WEBRTC__?.localAudioProducer?.closed)
+                };
+            }"""
+        )
 
     async def collect_telemetry(self) -> Dict[str, Any]:
         raw = await self.page.evaluate(
@@ -344,6 +473,13 @@ class BrowserParticipant:
                 let inboundAudioLost = 0;
                 let outboundVideoPackets = 0;
                 let inboundVideoPackets = 0;
+                let framesDecoded = 0;
+                let framesEncoded = 0;
+                let frameWidth = 0;
+                let frameHeight = 0;
+                let inboundPliCount = 0;
+                let outboundPliCount = 0;
+                let inboundNackCount = 0;
 
                 const pcs = [];
                 if (Array.isArray(qa.peerConnections)) pcs.push(...qa.peerConnections);
@@ -366,8 +502,15 @@ class BrowserParticipant:
                                 inboundAudioLost += Number(r.packetsLost || 0);
                             } else if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
                                 outboundVideoPackets += Number(r.packetsSent || 0);
+                                framesEncoded += Number(r.framesEncoded || 0);
+                                outboundPliCount += Number(r.pliCount || 0);
                             } else if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
                                 inboundVideoPackets += Number(r.packetsReceived || 0);
+                                framesDecoded += Number(r.framesDecoded || 0);
+                                inboundPliCount += Number(r.pliCount || 0);
+                                inboundNackCount += Number(r.nackCount || 0);
+                                if (r.frameWidth) frameWidth = Math.max(frameWidth, Number(r.frameWidth));
+                                if (r.frameHeight) frameHeight = Math.max(frameHeight, Number(r.frameHeight));
                             }
                         });
                     } catch (_) {}
@@ -380,6 +523,17 @@ class BrowserParticipant:
                     muted: Boolean(el.muted),
                     readyState: Number(el.readyState || 0),
                     currentTime: Number(el.currentTime || 0),
+                    hasSrcObject: Boolean(el.srcObject)
+                }));
+
+                const videoElements = Array.from(
+                    document.querySelectorAll('video')
+                ).map((el) => ({
+                    videoWidth: Number(el.videoWidth || 0),
+                    videoHeight: Number(el.videoHeight || 0),
+                    currentTime: Number(el.currentTime || 0),
+                    paused: Boolean(el.paused),
+                    readyState: Number(el.readyState || 0),
                     hasSrcObject: Boolean(el.srcObject)
                 }));
 
@@ -406,10 +560,19 @@ class BrowserParticipant:
                     inboundAudioLost,
                     outboundVideoPackets,
                     inboundVideoPackets,
+                    framesDecoded,
+                    framesEncoded,
+                    frameWidth,
+                    frameHeight,
+                    inboundPliCount,
+                    outboundPliCount,
+                    inboundNackCount,
                     audioElements,
+                    videoElements,
                     audioContextStates: acStates,
                     audioPlayCalls: Number(qa.audioPlayCalls || 0),
                     playErrors: Array.isArray(qa.audioErrors) ? qa.audioErrors : [],
+                    wsRecoveryEvents: Array.isArray(qa.wsRecoveryEvents) ? qa.wsRecoveryEvents : [],
                     localAudioTrackState,
                     speakingLocal,
                     desiredMicMuted: client?.getDesiredMicMuted?.() ?? null
@@ -426,10 +589,19 @@ class BrowserParticipant:
             "inbound_audio_lost": raw["inboundAudioLost"],
             "outbound_video_packets": raw["outboundVideoPackets"],
             "inbound_video_packets": raw["inboundVideoPackets"],
+            "frames_decoded": raw["framesDecoded"],
+            "frames_encoded": raw["framesEncoded"],
+            "frame_width": raw["frameWidth"],
+            "frame_height": raw["frameHeight"],
+            "inbound_pli_count": raw["inboundPliCount"],
+            "outbound_pli_count": raw["outboundPliCount"],
+            "inbound_nack_count": raw["inboundNackCount"],
             "audio_elements": raw["audioElements"],
+            "video_elements": raw["videoElements"],
             "audio_context_states": raw["audioContextStates"],
             "audio_play_calls": raw["audioPlayCalls"],
             "play_errors": raw["playErrors"],
+            "ws_recovery_events": raw["wsRecoveryEvents"],
             "local_audio_track_state": raw["localAudioTrackState"],
             "speaking_local": raw["speakingLocal"],
             "desired_mic_muted": raw["desiredMicMuted"],
@@ -444,18 +616,22 @@ class BrowserParticipant:
 
 
 class BrowserHarness:
-    """Manages Playwright Chromium lifecycle with fake WebRTC media capture."""
+    """Manages Playwright Chromium lifecycle with fake WebRTC media capture and optional Linux netem shaping."""
 
-    def __init__(self, config: TargetConfig):
+    def __init__(self, config: TargetConfig, use_netem: bool = False):
         self.config = config
+        self.use_netem = use_netem
         self._pw = None
         self.browser: Optional[Browser] = None
         self.contexts: List[BrowserContext] = []
+        self._launch_args: List[str] = []
+        self._shaped_browsers: List[Browser] = []
+        self._shapers: List[NetemShaper] = []
 
     async def __aenter__(self) -> "BrowserHarness":
         wav_path = ensure_synthetic_wav()
         self._pw = await async_playwright().start()
-        args = [
+        self._launch_args = [
             "--use-fake-ui-for-media-stream",
             "--use-fake-device-for-media-stream",
             f"--use-file-for-fake-audio-capture={wav_path}",
@@ -466,7 +642,7 @@ class BrowserHarness:
         last_err = None
         for channel in (None, "chrome", "msedge"):
             try:
-                launch_kwargs: Dict[str, Any] = {"headless": not self.config.headed, "args": args}
+                launch_kwargs: Dict[str, Any] = {"headless": not self.config.headed, "args": self._launch_args}
                 if channel:
                     launch_kwargs["channel"] = channel
                 self.browser = await self._pw.chromium.launch(**launch_kwargs)
@@ -481,6 +657,16 @@ class BrowserHarness:
                 await asyncio.wait_for(ctx.close(), timeout=5.0)
             except Exception:
                 pass
+        for br in self._shaped_browsers:
+            try:
+                await asyncio.wait_for(br.close(), timeout=5.0)
+            except Exception:
+                pass
+        for sh in self._shapers:
+            try:
+                sh.cleanup()
+            except Exception:
+                pass
         if self.browser:
             try:
                 await asyncio.wait_for(self.browser.close(), timeout=5.0)
@@ -492,13 +678,25 @@ class BrowserHarness:
             except Exception:
                 pass
 
-    async def create_participant(self, name: str) -> BrowserParticipant:
+    async def create_participant(self, name: str, shaped: bool = False) -> BrowserParticipant:
         assert self.browser is not None
-        ctx = await self.browser.new_context(
+        shaper: Optional[NetemShaper] = None
+        target_browser = self.browser
+
+        if shaped:
+            shaper = NetemShaper(enabled=bool(self.use_netem and self.config.enable_linux_netem))
+            self._shapers.append(shaper)
+            if shaper.use_netem:
+                target_browser = await shaper.launch_browser_in_netns(
+                    self._pw, self._launch_args, headed=self.config.headed
+                )
+                self._shaped_browsers.append(target_browser)
+
+        ctx = await target_browser.new_context(
             permissions=["microphone", "camera"],
             viewport={"width": 1280, "height": 800},
         )
         await ctx.add_init_script(MONITOR_INIT_SCRIPT)
         self.contexts.append(ctx)
         page = await ctx.new_page()
-        return BrowserParticipant(name=name, context=ctx, page=page, config=self.config)
+        return BrowserParticipant(name=name, context=ctx, page=page, config=self.config, shaper=shaper)
