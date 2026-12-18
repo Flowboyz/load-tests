@@ -127,6 +127,50 @@
     td input { padding: 4px 6px; font-size: 0.78rem; }
     a { color: #60a5fa; text-decoration: none; }
     a:hover { text-decoration: underline; }
+    .running-banner {
+      display: none;
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: #172554;
+      border-bottom: 1px solid #3b82f6;
+      padding: 10px 24px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .pulse-dot {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #3b82f6;
+      margin-right: 8px;
+      animation: pulse 1.2s infinite ease-in-out;
+    }
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.35); opacity: 0.45; }
+    }
+    .console-active {
+      border-color: #3b82f6 !important;
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.28);
+    }
+    .toast {
+      position: fixed;
+      bottom: 22px;
+      right: 22px;
+      z-index: 100;
+      background: #1e293b;
+      border: 1px solid #3b82f6;
+      color: #f8fafc;
+      padding: 12px 16px;
+      border-radius: 8px;
+      font-size: 0.86rem;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+      display: none;
+    }
   </style>
 </head>
 <body>
@@ -146,9 +190,22 @@
     </div>
   </header>
 
+  <div id="runningBanner" class="running-banner">
+    <div style="display:flex;align-items:center;">
+      <span class="pulse-dot"></span>
+      <strong id="bannerText">Test Running...</strong>
+      <span id="bannerElapsed" class="badge running" style="margin-left:10px;">00:00</span>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button class="secondary" style="padding:5px 10px;font-size:0.78rem;" onclick="jumpToConsole()">Jump to Console</button>
+      <button class="danger" style="padding:5px 10px;font-size:0.78rem;" onclick="stopActiveRun()">Stop Test</button>
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+
   <div class="container">
     <div>
-      <div class="card">
+      <div class="card" id="consoleCard">
         <h2>Editable Target Environment</h2>
         <label>Preset</label>
         <select id="envPreset" onchange="applyPreset()">
@@ -183,8 +240,10 @@
         <div id="apiKeyHint" class="subtitle" style="margin-top: 4px;"></div>
 
         <div class="checkbox-row">
-          <input id="headedMode" type="checkbox" />
-          <label for="headedMode" style="margin:0;color:var(--text);">Show browser window (Headed, local desktop only)</label>
+          <input id="headedMode" type="checkbox" {{ 'disabled' if is_headless_server else '' }} />
+          <label for="headedMode" style="margin:0;color:var(--text);">
+            {{ 'Browser window (Headless automatically on Linux server)' if is_headless_server else 'Show browser window (Headed, local desktop only)' }}
+          </label>
         </div>
 
         <div class="row" style="margin-top: 14px;">
@@ -194,7 +253,7 @@
         <div id="configMsg" class="subtitle" style="margin-top:8px;"></div>
       </div>
 
-      <div class="card">
+      <div class="card" id="consoleCard">
         <h2>Suite Run Options &amp; BOT Filter</h2>
         <div class="checkbox-row">
           <input id="quickMode" type="checkbox" checked />
@@ -225,7 +284,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="consoleCard">
         <div class="row" style="margin-bottom:8px;">
           <h2 style="margin:0;">Editable ANP-01..06 Profiles</h2>
           <div style="text-align:right;"><button class="secondary" style="padding:4px 8px;font-size:0.75rem;" onclick="resetAnp()">Reset Defaults</button></div>
@@ -238,12 +297,12 @@
     </div>
 
     <div>
-      <div class="card">
+      <div class="card" id="consoleCard">
         <h2>Test Suites</h2>
         <div id="scenariosList">Loading scenarios...</div>
       </div>
 
-      <div class="card">
+      <div class="card" id="consoleCard">
         <div class="row" style="margin-bottom:10px;">
           <h2 style="margin:0;">Live Execution Console</h2>
           <div style="text-align:right;">
@@ -254,7 +313,7 @@
         <pre id="liveLogs" class="logbox">Select a suite above and click Run.</pre>
       </div>
 
-      <div class="card">
+      <div class="card" id="consoleCard">
         <div class="row" style="margin-bottom:8px;">
           <h2 style="margin:0;">Generated Reports (KV12-11 Redacted)</h2>
           <div style="text-align:right;"><button class="secondary" onclick="loadReports()">Refresh</button></div>
@@ -274,9 +333,46 @@
 
   <script>
     const PRESETS = {{ presets | tojson }};
+    const IS_HEADLESS_SERVER = {{ is_headless_server | tojson }};
     let currentAnp = {{ default_anp | tojson }};
     let activeRunId = null;
     let pollTimer = null;
+    let elapsedTimer = null;
+    let runStartedMs = 0;
+
+    function showToast(msg, durationMs = 4500) {
+      const t = document.getElementById('toast');
+      t.textContent = msg;
+      t.style.display = 'block';
+      clearTimeout(t._hideTimer);
+      t._hideTimer = setTimeout(() => { t.style.display = 'none'; }, durationMs);
+    }
+
+    function jumpToConsole() {
+      const card = document.getElementById('consoleCard');
+      if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    function updateElapsed() {
+      if (!runStartedMs) return;
+      const secs = Math.max(0, Math.floor((Date.now() - runStartedMs) / 1000));
+      const mm = String(Math.floor(secs / 60)).padStart(2, '0');
+      const ss = String(secs % 60).padStart(2, '0');
+      document.getElementById('bannerElapsed').textContent = `${mm}:${ss}`;
+    }
+
+    function setButtonsBusy(activeSuiteId) {
+      document.querySelectorAll('.run-suite-btn').forEach(btn => {
+        const sid = btn.getAttribute('data-suite');
+        if (activeSuiteId) {
+          btn.disabled = true;
+          btn.textContent = sid === activeSuiteId ? 'Running...' : 'Busy';
+        } else {
+          btn.disabled = false;
+          btn.textContent = 'Run';
+        }
+      });
+    }
 
     function initBotGrid() {
       const grid = document.getElementById('botGrid');
@@ -361,7 +457,7 @@
       document.getElementById('roomSlug').value = c.room || '';
       document.getElementById('executedBy').value = c.executed_by || '';
       document.getElementById('commitSha').value = c.commit_sha || '';
-      document.getElementById('headedMode').checked = !!c.headed;
+      document.getElementById('headedMode').checked = IS_HEADLESS_SERVER ? false : !!c.headed;
       document.getElementById('apiKeyHint').textContent = c.has_external_api_key
         ? `Saved key: ${c.external_api_key_masked}`
         : 'No external API key saved yet.';
@@ -425,7 +521,7 @@
             <strong>${s.name}</strong> <span class="badge">${s.category}</span>
             <p>${s.description}</p>
           </div>
-          <button onclick="startScenario('${s.id}')">Run</button>
+          <button class="run-suite-btn" data-suite="${s.id}" onclick="startScenario('${s.id}')">Run</button>
         `;
         container.appendChild(div);
       }
@@ -447,12 +543,24 @@
       });
       const data = await res.json();
       if (!data.ok) {
-        alert(data.error || 'Failed to start run');
+        showToast(data.error || 'Failed to start run');
         return;
       }
       activeRunId = data.run.run_id;
+      runStartedMs = Date.now();
       document.getElementById('stopBtn').style.display = 'inline-block';
-      document.getElementById('liveLogs').textContent = 'Starting run...';
+      document.getElementById('runningBanner').style.display = 'flex';
+      document.getElementById('bannerText').textContent = `Running: ${data.run.suite_name} (room: ${data.run.room})`;
+      document.getElementById('consoleCard').classList.add('console-active');
+      document.getElementById('liveLogs').textContent = (data.run.logs || []).join('\n') || 'Starting run...';
+      setButtonsBusy(suiteId);
+      updateElapsed();
+      if (elapsedTimer) clearInterval(elapsedTimer);
+      elapsedTimer = setInterval(updateElapsed, 1000);
+
+      showToast(`Started ${suiteId} — scrolling to Live Execution Console`);
+      jumpToConsole();
+
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(pollActiveRun, 1000);
       pollActiveRun();
@@ -475,7 +583,12 @@
       if (run.status !== 'running') {
         clearInterval(pollTimer);
         pollTimer = null;
+        if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
         document.getElementById('stopBtn').style.display = 'none';
+        document.getElementById('runningBanner').style.display = 'none';
+        document.getElementById('consoleCard').classList.remove('console-active');
+        setButtonsBusy(null);
+        showToast(`Finished ${run.suite_id}: ${run.status.toUpperCase()}`, 6000);
         loadReports();
       }
     }

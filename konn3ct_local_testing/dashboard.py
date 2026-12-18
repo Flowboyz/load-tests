@@ -54,7 +54,12 @@ class RunManager:
             "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "finished_at": None,
             "report_folder": run_dir.name,
-            "logs": [],
+            "logs": [
+                redact_text(
+                    f"[Dashboard] Queued '{scenario.name}' on env={cfg.env} (room={options.get('room') or cfg.room})...",
+                    secret_list,
+                )
+            ],
             "result": None,
         }
         with self._lock:
@@ -155,13 +160,17 @@ def create_app() -> Flask:
     def enforce_auth():
         if not _is_auth_enabled():
             return None
-        if request.endpoint in ("login", "logout", "static"):
+        if request.endpoint in ("login", "logout", "static", "favicon"):
             return None
         if session.get("qa_authed") is True:
             return None
         if request.path.startswith("/api/"):
             return jsonify({"ok": False, "error": "Authentication required"}), 401
         return redirect(url_for("login"))
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return ("", 204)
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
@@ -187,12 +196,18 @@ def create_app() -> Flask:
 
     @app.get("/")
     def index():
+        headless_server = (
+            os.name == "posix"
+            and not os.environ.get("DISPLAY")
+            and not os.environ.get("WAYLAND_DISPLAY")
+        )
         return render_template(
             "index.html",
             presets=PRESETS,
             auth_enabled=_is_auth_enabled(),
             netem_available=is_linux_netem_available(),
             default_anp=get_default_anp_copy(),
+            is_headless_server=headless_server,
         )
 
     @app.get("/api/config")

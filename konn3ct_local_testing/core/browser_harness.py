@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -627,6 +628,12 @@ class BrowserHarness:
         self._launch_args: List[str] = []
         self._shaped_browsers: List[Browser] = []
         self._shapers: List[NetemShaper] = []
+        self._is_headless_linux = (
+            os.name == "posix"
+            and not os.environ.get("DISPLAY")
+            and not os.environ.get("WAYLAND_DISPLAY")
+        )
+        self._effective_headed = bool(self.config.headed and not self._is_headless_linux)
 
     async def __aenter__(self) -> "BrowserHarness":
         wav_path = ensure_synthetic_wav()
@@ -639,17 +646,20 @@ class BrowserHarness:
             "--disable-features=WebRtcHideLocalIpsWithMdns",
             "--auto-select-desktop-capture-source=Entire screen",
         ]
-        last_err = None
+        if os.name == "posix":
+            self._launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+
+        errors: List[str] = []
         for channel in (None, "chrome", "msedge"):
             try:
-                launch_kwargs: Dict[str, Any] = {"headless": not self.config.headed, "args": self._launch_args}
+                launch_kwargs: Dict[str, Any] = {"headless": not self._effective_headed, "args": self._launch_args}
                 if channel:
                     launch_kwargs["channel"] = channel
                 self.browser = await self._pw.chromium.launch(**launch_kwargs)
                 return self
             except Exception as exc:
-                last_err = exc
-        raise RuntimeError(f"Failed to launch Chromium/Chrome/Edge via Playwright: {last_err}")
+                errors.append(f"{channel or 'chromium'}: {exc}")
+        raise RuntimeError("Failed to launch browser via Playwright -> " + " | ".join(errors))
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         for ctx in self.contexts:
@@ -688,7 +698,7 @@ class BrowserHarness:
             self._shapers.append(shaper)
             if shaper.use_netem:
                 target_browser = await shaper.launch_browser_in_netns(
-                    self._pw, self._launch_args, headed=self.config.headed
+                    self._pw, self._launch_args, headed=self._effective_headed
                 )
                 self._shaped_browsers.append(target_browser)
 
