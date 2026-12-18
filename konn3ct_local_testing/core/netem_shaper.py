@@ -8,6 +8,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -74,6 +75,7 @@ class NetemShaper:
 
         self._netns_dir = Path(f"/etc/netns/{self.ns_name}")
         self._browser_proc: Optional[subprocess.Popen] = None
+        self._proxy_proc: Optional[subprocess.Popen] = None
         self._cdp_session = None
         self._setup_done = False
 
@@ -149,8 +151,8 @@ class NetemShaper:
             "exec",
             self.ns_name,
             exe_path,
-            f"--remote-debugging-address={self.ns_ip}",
             f"--remote-debugging-port={cdp_port}",
+            "--remote-allow-origins=*",
             f"--user-data-dir={user_data_dir}",
             "--no-sandbox",
             "--disable-dev-shm-usage",
@@ -162,14 +164,44 @@ class NetemShaper:
         chrome_cmd.extend(launch_args)
         chrome_cmd.append("about:blank")
 
+        # Forward ns_ip:cdp_port -> 127.0.0.1:cdp_port inside netns because Chrome 160 binds CDP to 127.0.0.1 only
+        relay_code = (
+            "import asyncio, sys\n"
+            "ns_ip, port = sys.argv[1], int(sys.argv[2])\n"
+            "async def pipe(r, w):\n"
+            "    try:\n"
+            "        while d := await r.read(65536):\n"
+            "            w.write(d); await w.drain()\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    finally:\n"
+            "        w.close()\n"
+            "async def handle(cr, cw):\n"
+            "    try:\n"
+            "        sr, sw = await asyncio.open_connection('127.0.0.1', port)\n"
+            "        await asyncio.gather(pipe(cr, sw), pipe(sr, cw))\n"
+            "    except Exception:\n"
+            "        cw.close()\n"
+            "async def main():\n"
+            "    srv = await asyncio.start_server(handle, ns_ip, port)\n"
+            "    async with srv: await srv.serve_forever()\n"
+            "asyncio.run(main())\n"
+        )
+        self._proxy_proc = subprocess.Popen(
+            ["ip", "netns", "exec", self.ns_name, sys.executable, "-c", relay_code, self.ns_ip, str(cdp_port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
         self._browser_proc = subprocess.Popen(
             chrome_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
 
-        # Wait until CDP HTTP endpoint inside netns is listening
+        # Wait until CDP HTTP endpoint inside netns is listening and resolve websocket URL
         cdp_url = f"http://{self.ns_ip}:{cdp_port}"
+        ws_url = None
         deadline = time.time() + 15.0
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5)) as sess:
             while time.time() < deadline:
@@ -178,14 +210,18 @@ class NetemShaper:
                 try:
                     async with sess.get(f"{cdp_url}/json/version") as resp:
                         if resp.status == 200:
-                            break
+                            info = await resp.json()
+                            raw_ws = info.get("webSocketDebuggerUrl") or ""
+                            if raw_ws:
+                                ws_url = raw_ws.replace("127.0.0.1", self.ns_ip)
+                                break
                 except Exception:
                     pass
                 await asyncio.sleep(0.2)
             else:
                 raise RuntimeError(f"Timed out waiting for Chromium CDP endpoint at {cdp_url}")
 
-        browser = await playwright_obj.chromium.connect_over_cdp(cdp_url)
+        browser = await playwright_obj.chromium.connect_over_cdp(ws_url or cdp_url)
         return browser
 
     def attach_cdp_fallback(self, cdp_session) -> None:
@@ -292,16 +328,18 @@ class NetemShaper:
         return "cdp_fallback"
 
     def cleanup(self) -> None:
-        if self._browser_proc is not None:
-            try:
-                self._browser_proc.terminate()
-                self._browser_proc.wait(timeout=3)
-            except Exception:
+        for proc_attr in ("_browser_proc", "_proxy_proc"):
+            proc = getattr(self, proc_attr, None)
+            if proc is not None:
                 try:
-                    self._browser_proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=3)
                 except Exception:
-                    pass
-            self._browser_proc = None
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                setattr(self, proc_attr, None)
 
         if self.use_netem and self._setup_done:
             if self.wan_iface:
