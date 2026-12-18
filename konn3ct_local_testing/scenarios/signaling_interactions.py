@@ -39,7 +39,9 @@ class SignalingInteractionsScenario(BaseScenario):
                 "summary": "Target unreachable.",
             }
 
-        room_id = options.get("room") or f"playwright-sig-{uuid.uuid4().hex[:6]}"
+        room_id = options.get("room") or config.room or f"playwright-sig-{uuid.uuid4().hex[:6]}"
+        if config.env == "local" and room_id in ("", "dev-local-test", "playwright-dev-test"):
+            room_id = f"playwright-sig-{uuid.uuid4().hex[:6]}"
         marker = f"QA-MSG-{uuid.uuid4().hex[:5]}"
         checks: List[Dict[str, str]] = []
 

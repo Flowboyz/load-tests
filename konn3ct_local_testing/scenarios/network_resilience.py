@@ -39,7 +39,9 @@ class NetworkResilienceScenario(BaseScenario):
                 "summary": "Target unreachable.",
             }
 
-        room_id = options.get("room") or f"playwright-net-{uuid.uuid4().hex[:6]}"
+        room_id = options.get("room") or config.room or f"playwright-net-{uuid.uuid4().hex[:6]}"
+        if config.env == "local" and room_id in ("", "dev-local-test", "playwright-dev-test"):
+            room_id = f"playwright-net-{uuid.uuid4().hex[:6]}"
         quick = bool(options.get("quick_mode", False))
         drops = [3, 5] if quick else [5, 15]
         checks: List[Dict[str, str]] = []

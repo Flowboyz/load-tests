@@ -40,9 +40,12 @@ class VideoAndScreenShareScenario(BaseScenario):
                 "summary": "Target frontend or signaling API unreachable.",
             }
 
-        room_id = options.get("room") or f"playwright-vid-{uuid.uuid4().hex[:6]}"
+        room_id = options.get("room") or config.room or f"playwright-vid-{uuid.uuid4().hex[:6]}"
+        if config.env == "local" and room_id in ("", "dev-local-test", "playwright-dev-test"):
+            room_id = f"playwright-vid-{uuid.uuid4().hex[:6]}"
         wait_s = 2.5 if options.get("quick_mode") else 4.0
         checks: List[Dict[str, str]] = []
+        log_cb(f"[Video/ScreenShare] Joining room '{room_id}' on {config.frontend_url}...")
 
         async with BrowserHarness(config) as harness:
             p1 = await harness.create_participant("Dev Video Sender")
@@ -53,10 +56,8 @@ class VideoAndScreenShareScenario(BaseScenario):
             await p1.set_muted(False)
             await asyncio.sleep(1.5)
 
-            # Turn camera on if button shows "Turn on camera"
-            cam_on_btn = p1.page.locator('button[title*="Turn on camera" i], [data-testid*="camera-on"]').first
-            if await cam_on_btn.count() > 0 and await cam_on_btn.is_visible():
-                await cam_on_btn.click()
+            await p1.set_camera(True)
+            await p2.set_camera(True)
 
             tel1_a = await p1.collect_telemetry()
             tel2_a = await p2.collect_telemetry()

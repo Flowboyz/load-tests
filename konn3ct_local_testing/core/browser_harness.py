@@ -207,6 +207,13 @@ class BrowserParticipant:
         controls = self.page.locator(
             'button[title="Mute"], button[title="Unmute"], [data-testid="ctrl-mute"], [data-testid="ctrl-unmute"]'
         ).first
+        conn_failed = self.page.get_by_text("Connection Failed").first
+        await controls.or_(conn_failed).first.wait_for(state="visible", timeout=self.config.timeout_ms)
+        if await conn_failed.count() > 0 and await conn_failed.is_visible():
+            raise RuntimeError(
+                f"Connection Failed for room '{room_slug}' on {self.config.frontend_url}. "
+                f"On staging, verify that room '{room_slug}' exists and signaling is healthy."
+            )
         await controls.wait_for(state="visible", timeout=self.config.timeout_ms)
 
     async def is_muted(self) -> Optional[bool]:
@@ -397,9 +404,9 @@ class BrowserParticipant:
 
     async def set_camera(self, enabled: bool) -> bool:
         sel = (
-            'button[title*="Turn off camera" i], [data-testid="ctrl-turn-off-camera"]'
+            '[data-testid="ctrl-camera-off"], button[title="Camera off"], button[title*="Turn off camera" i], [data-testid="ctrl-turn-off-camera"]'
             if not enabled
-            else 'button[title*="Turn on camera" i], [data-testid="ctrl-turn-on-camera"]'
+            else '[data-testid="ctrl-camera-on"], button[title="Camera on"], button[title*="Turn on camera" i], [data-testid="ctrl-turn-on-camera"]'
         )
         btn = self.page.locator(sel).first
         if await btn.count() > 0 and await btn.is_visible():

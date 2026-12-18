@@ -82,6 +82,8 @@ class RunManager:
             async def _exec() -> None:
                 try:
                     merged_opts = {**scenario.default_options, **(options or {})}
+                    if not merged_opts.get("room"):
+                        merged_opts["room"] = cfg.room
                     res = await scenario.run(cfg, merged_opts, log_cb, run_dir)
                     write_report(run_dir, cfg, scenario.id, scenario.name, res)
                     with self._lock:
