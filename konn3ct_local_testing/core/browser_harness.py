@@ -135,12 +135,24 @@ def classify_audio_fault(
 
     audio_els = receiver_telemetry.get("audio_elements") or []
     ac_states = receiver_telemetry.get("audio_context_states") or []
-    errors = (receiver_telemetry.get("console_errors") or []) + (receiver_telemetry.get("play_errors") or [])
 
-    has_paused_audio = any(bool(el.get("paused")) for el in audio_els) if audio_els else True
-    has_suspended_ac = any(s == "suspended" for s in ac_states)
+    # Ignore unused/idle <audio> slots (hasSrcObject=false, muted=true) and focus on active remote streams
+    active_audio_els = [el for el in audio_els if el.get("hasSrcObject", True) and not el.get("muted", False)]
+    if not active_audio_els:
+        active_audio_els = [el for el in audio_els if el.get("hasSrcObject", True)]
+
+    has_paused_audio = any(bool(el.get("paused")) for el in active_audio_els) if active_audio_els else True
+
+    live_ac_states = [s for s in ac_states if s != "closed"]
+    has_suspended_ac = bool(live_ac_states) and all(s == "suspended" for s in live_ac_states)
+
+    play_errs = receiver_telemetry.get("play_errors") or []
+    audio_console_errs = [
+        e for e in (receiver_telemetry.get("console_errors") or [])
+        if "wake lock" not in str(e).lower() and ("audio" in str(e).lower() or "play" in str(e).lower())
+    ]
     has_play_exception = any(
-        ("NotAllowedError" in str(e) or "AbortError" in str(e)) for e in errors
+        ("NotAllowedError" in str(e) or "AbortError" in str(e)) for e in (list(play_errs) + audio_console_errs)
     )
 
     if has_paused_audio or has_suspended_ac or has_play_exception:
@@ -168,6 +180,8 @@ class BrowserParticipant:
     def _on_console(self, msg) -> None:
         if msg.type in ("error", "warning"):
             txt = msg.text or ""
+            if "wake lock" in txt.lower():
+                return
             if (
                 msg.type == "error"
                 or "NotAllowedError" in txt
