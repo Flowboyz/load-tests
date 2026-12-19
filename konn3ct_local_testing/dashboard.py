@@ -13,10 +13,12 @@ import uuid
 from typing import Any, Dict, List
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify, redirect, render_template, request, send_from_directory, session, url_for
+from flask import Flask, Response, jsonify, redirect, render_template, request, send_from_directory, session, url_for
 
+from core.browser_harness import can_run_headed, is_xvfb_available
 from core.config import BASE_DIR, ENV_PATH, PRESETS, load_config, save_local_config
 from core.health import preflight_check
+from core.live_preview import live_preview, reset_active_run_id, set_active_run_id
 from core.netem_shaper import get_default_anp_copy, is_linux_netem_available
 from core.redactor import redact_text
 from core.report_builder import REPORTS_ROOT, create_run_dir, write_report
@@ -42,6 +44,8 @@ class RunManager:
         run_dir = create_run_dir(scenario.id)
         secret_list = [cfg.external_api_key] if cfg.external_api_key else []
 
+        live_preview.register_run(run_id, enabled=bool(cfg.headed))
+
         run_record = {
             "run_id": run_id,
             "suite_id": scenario.id,
@@ -50,6 +54,7 @@ class RunManager:
             "frontend_url": cfg.frontend_url,
             "api_url": cfg.api_url,
             "room": options.get("room") or cfg.room,
+            "headed": bool(cfg.headed),
             "status": "running",
             "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "finished_at": None,
@@ -80,6 +85,7 @@ class RunManager:
                 self._loops[run_id] = loop
 
             async def _exec() -> None:
+                tok = set_active_run_id(run_id)
                 try:
                     merged_opts = {**scenario.default_options, **(options or {})}
                     if not merged_opts.get("room"):
@@ -102,6 +108,7 @@ class RunManager:
                         self._runs[run_id]["status"] = "failed"
                         self._runs[run_id]["result"] = {"status": "FAIL", "summary": err}
                 finally:
+                    reset_active_run_id(tok)
                     with self._lock:
                         self._runs[run_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
                         self._tasks.pop(run_id, None)
@@ -210,6 +217,8 @@ def create_app() -> Flask:
             netem_available=is_linux_netem_available(),
             default_anp=get_default_anp_copy(),
             is_headless_server=headless_server,
+            can_headed=can_run_headed(),
+            xvfb_available=is_xvfb_available(),
         )
 
     @app.get("/api/config")
@@ -273,6 +282,17 @@ def create_app() -> Flask:
         if not rec:
             return jsonify({"ok": False, "error": "Run not found"}), 404
         return jsonify({"ok": True, "run": rec})
+
+    @app.get("/api/runs/<run_id>/frames")
+    def get_run_frames_api(run_id: str):
+        return jsonify({"ok": True, **live_preview.list_frames(run_id)})
+
+    @app.get("/api/runs/<run_id>/frames/<frame_id>.jpg")
+    def get_run_frame_image_api(run_id: str, frame_id: str):
+        jpg = live_preview.get_frame_bytes(run_id, frame_id)
+        if not jpg:
+            return jsonify({"ok": False, "error": "Frame not found"}), 404
+        return Response(jpg, mimetype="image/jpeg", headers={"Cache-Control": "no-store, max-age=0"})
 
     @app.post("/api/runs/<run_id>/stop")
     def stop_run_api(run_id: str):

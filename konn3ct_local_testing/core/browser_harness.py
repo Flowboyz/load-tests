@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -11,8 +14,21 @@ from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 
 from core.audio_asset import ensure_synthetic_wav
 from core.config import TargetConfig
+from core.live_preview import get_active_run_id, live_preview
 from core.netem_shaper import NetemShaper, is_linux_netem_available
 from core.redactor import redact_text
+
+
+def is_xvfb_available() -> bool:
+    """Returns True on POSIX when Xvfb is installed for virtual headed displays."""
+    return os.name == "posix" and bool(shutil.which("Xvfb"))
+
+
+def can_run_headed() -> bool:
+    """Returns True when Chromium can run in headed mode (desktop OS, live display, or Xvfb)."""
+    if os.name != "posix":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or is_xvfb_available())
 
 MONITOR_INIT_SCRIPT = r"""
 (() => {
@@ -754,15 +770,55 @@ class BrowserHarness:
         self._launch_args: List[str] = []
         self._shaped_browsers: List[Browser] = []
         self._shapers: List[NetemShaper] = []
+        self._xvfb_proc: Optional[subprocess.Popen] = None
+        self._xvfb_display: Optional[str] = None
+        self._preview_tasks: List[asyncio.Task] = []
+        self._preview_run_id: Optional[str] = get_active_run_id()
         self._is_headless_linux = (
             os.name == "posix"
             and not os.environ.get("DISPLAY")
             and not os.environ.get("WAYLAND_DISPLAY")
         )
-        self._effective_headed = bool(self.config.headed and not self._is_headless_linux)
+        self._needs_xvfb = bool(self.config.headed and self._is_headless_linux and is_xvfb_available())
+        self._effective_headed = bool(self.config.headed and (not self._is_headless_linux or self._needs_xvfb))
+
+    async def _start_xvfb(self) -> Optional[str]:
+        """Starts an isolated Xvfb virtual display and waits for its UNIX socket."""
+        for num in range(99, 200):
+            sock = Path(f"/tmp/.X11-unix/X{num}")
+            lock = Path(f"/tmp/.X{num}-lock")
+            if sock.exists() or lock.exists():
+                continue
+            proc = subprocess.Popen(
+                ["Xvfb", f":{num}", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-ac"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(30):
+                if proc.poll() is not None:
+                    break
+                if sock.exists():
+                    self._xvfb_proc = proc
+                    return f":{num}"
+                await asyncio.sleep(0.1)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        return None
 
     async def __aenter__(self) -> "BrowserHarness":
         wav_path = ensure_synthetic_wav()
+        if self._needs_xvfb:
+            self._xvfb_display = await self._start_xvfb()
+            if not self._xvfb_display:
+                self._effective_headed = False
+
         self._pw = await async_playwright().start()
         self._launch_args = [
             "--use-fake-ui-for-media-stream",
@@ -771,6 +827,7 @@ class BrowserHarness:
             "--autoplay-policy=no-user-gesture-required",
             "--disable-features=WebRtcHideLocalIpsWithMdns",
             "--auto-select-desktop-capture-source=Entire screen",
+            "--window-size=1280,800",
         ]
         if os.name == "posix":
             self._launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
@@ -779,40 +836,69 @@ class BrowserHarness:
         for channel in (None, "chrome", "msedge"):
             try:
                 launch_kwargs: Dict[str, Any] = {"headless": not self._effective_headed, "args": self._launch_args}
+                if self._xvfb_display:
+                    launch_kwargs["env"] = {**os.environ, "DISPLAY": self._xvfb_display}
                 if channel:
                     launch_kwargs["channel"] = channel
                 self.browser = await self._pw.chromium.launch(**launch_kwargs)
                 return self
             except Exception as exc:
                 errors.append(f"{channel or 'chromium'}: {exc}")
+        if self._xvfb_proc is not None:
+            try:
+                self._xvfb_proc.terminate()
+                self._xvfb_proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    self._xvfb_proc.kill()
+                except Exception:
+                    pass
+            self._xvfb_proc = None
         raise RuntimeError("Failed to launch browser via Playwright -> " + " | ".join(errors))
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        for ctx in self.contexts:
-            try:
-                await asyncio.wait_for(ctx.close(), timeout=5.0)
-            except Exception:
-                pass
-        for br in self._shaped_browsers:
-            try:
-                await asyncio.wait_for(br.close(), timeout=5.0)
-            except Exception:
-                pass
-        for sh in self._shapers:
-            try:
-                sh.cleanup()
-            except Exception:
-                pass
-        if self.browser:
-            try:
-                await asyncio.wait_for(self.browser.close(), timeout=5.0)
-            except Exception:
-                pass
-        if self._pw:
-            try:
-                await asyncio.wait_for(self._pw.stop(), timeout=5.0)
-            except Exception:
-                pass
+        for t in self._preview_tasks:
+            t.cancel()
+        if self._preview_tasks:
+            await asyncio.gather(*self._preview_tasks, return_exceptions=True)
+            self._preview_tasks.clear()
+        try:
+            for ctx in self.contexts:
+                try:
+                    await asyncio.wait_for(ctx.close(), timeout=5.0)
+                except Exception:
+                    pass
+            for br in self._shaped_browsers:
+                try:
+                    await asyncio.wait_for(br.close(), timeout=5.0)
+                except Exception:
+                    pass
+            for sh in self._shapers:
+                try:
+                    sh.cleanup()
+                except Exception:
+                    pass
+            if self.browser:
+                try:
+                    await asyncio.wait_for(self.browser.close(), timeout=5.0)
+                except Exception:
+                    pass
+            if self._pw:
+                try:
+                    await asyncio.wait_for(self._pw.stop(), timeout=5.0)
+                except Exception:
+                    pass
+        finally:
+            if self._xvfb_proc is not None:
+                try:
+                    self._xvfb_proc.terminate()
+                    self._xvfb_proc.wait(timeout=3.0)
+                except Exception:
+                    try:
+                        self._xvfb_proc.kill()
+                    except Exception:
+                        pass
+                self._xvfb_proc = None
 
     async def create_participant(self, name: str, shaped: bool = False) -> BrowserParticipant:
         assert self.browser is not None
@@ -824,7 +910,10 @@ class BrowserHarness:
             self._shapers.append(shaper)
             if shaper.use_netem:
                 target_browser = await shaper.launch_browser_in_netns(
-                    self._pw, self._launch_args, headed=self._effective_headed
+                    self._pw,
+                    self._launch_args,
+                    headed=self._effective_headed,
+                    display=self._xvfb_display,
                 )
                 self._shaped_browsers.append(target_browser)
 
@@ -835,4 +924,26 @@ class BrowserHarness:
         await ctx.add_init_script(MONITOR_INIT_SCRIPT)
         self.contexts.append(ctx)
         page = await ctx.new_page()
+
+        if self.config.headed and self._preview_run_id:
+            run_id = self._preview_run_id
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_").lower() or "bot"
+            frame_id = f"p{len(self._preview_tasks) + 1}_{slug}"
+
+            async def _capture_loop(p: Page, rid: str, fid: str, label: str) -> None:
+                while not p.is_closed():
+                    try:
+                        jpg = await p.screenshot(type="jpeg", quality=60, full_page=False, timeout=4000)
+                        live_preview.update_frame(rid, fid, label, jpg)
+                    except asyncio.CancelledError:
+                        break
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.sleep(1.2)
+                    except asyncio.CancelledError:
+                        break
+
+            self._preview_tasks.append(asyncio.create_task(_capture_loop(page, run_id, frame_id, name)))
+
         return BrowserParticipant(name=name, context=ctx, page=page, config=self.config, shaper=shaper)

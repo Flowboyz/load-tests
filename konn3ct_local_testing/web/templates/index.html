@@ -171,6 +171,34 @@
       box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
       display: none;
     }
+    .preview-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 12px;
+    }
+    .preview-tile {
+      background: #060913;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .preview-tile-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 0.78rem;
+    }
+    .preview-tile img {
+      display: block;
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      object-fit: cover;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0b1120;
+    }
   </style>
 </head>
 <body>
@@ -205,7 +233,7 @@
 
   <div class="container">
     <div>
-      <div class="card" id="consoleCard">
+      <div class="card">
         <h2>Editable Target Environment</h2>
         <label>Preset</label>
         <select id="envPreset" onchange="applyPreset()">
@@ -240,9 +268,15 @@
         <div id="apiKeyHint" class="subtitle" style="margin-top: 4px;"></div>
 
         <div class="checkbox-row">
-          <input id="headedMode" type="checkbox" {{ 'disabled' if is_headless_server else '' }} />
+          <input id="headedMode" type="checkbox" {{ '' if can_headed else 'disabled' }} />
           <label for="headedMode" style="margin:0;color:var(--text);">
-            {{ 'Browser window (Headless automatically on Linux server)' if is_headless_server else 'Show browser window (Headed, local desktop only)' }}
+            {% if is_headless_server and xvfb_available %}
+              Show live browser window (Headed via Xvfb + Live Portal Preview)
+            {% elif not can_headed %}
+              Browser window (Unavailable — no display or Xvfb)
+            {% else %}
+              Show browser window (Headed + Live Portal Preview)
+            {% endif %}
           </label>
         </div>
 
@@ -253,7 +287,7 @@
         <div id="configMsg" class="subtitle" style="margin-top:8px;"></div>
       </div>
 
-      <div class="card" id="consoleCard">
+      <div class="card">
         <h2>Suite Run Options &amp; BOT Filter</h2>
         <div class="checkbox-row">
           <input id="quickMode" type="checkbox" checked />
@@ -284,7 +318,7 @@
         </div>
       </div>
 
-      <div class="card" id="consoleCard">
+      <div class="card">
         <div class="row" style="margin-bottom:8px;">
           <h2 style="margin:0;">Editable ANP-01..06 Profiles</h2>
           <div style="text-align:right;"><button class="secondary" style="padding:4px 8px;font-size:0.75rem;" onclick="resetAnp()">Reset Defaults</button></div>
@@ -297,9 +331,21 @@
     </div>
 
     <div>
-      <div class="card" id="consoleCard">
+      <div class="card">
         <h2>Test Suites</h2>
         <div id="scenariosList">Loading scenarios...</div>
+      </div>
+
+      <div class="card" id="liveBrowserCard" style="display:none;">
+        <div class="row" style="margin-bottom:10px;">
+          <h2 style="margin:0;">Live Browser Windows</h2>
+          <div style="text-align:right;">
+            <span id="liveBrowserBadge" class="badge running">LIVE</span>
+          </div>
+        </div>
+        <div id="liveBrowserGrid" class="preview-grid">
+          <div class="subtitle">Waiting for bot browser windows...</div>
+        </div>
       </div>
 
       <div class="card" id="consoleCard">
@@ -313,7 +359,7 @@
         <pre id="liveLogs" class="logbox">Select a suite above and click Run.</pre>
       </div>
 
-      <div class="card" id="consoleCard">
+      <div class="card">
         <div class="row" style="margin-bottom:8px;">
           <h2 style="margin:0;">Generated Reports (KV12-11 Redacted)</h2>
           <div style="text-align:right;"><button class="secondary" onclick="loadReports()">Refresh</button></div>
@@ -334,9 +380,11 @@
   <script>
     const PRESETS = {{ presets | tojson }};
     const IS_HEADLESS_SERVER = {{ is_headless_server | tojson }};
+    const CAN_HEADED = {{ can_headed | tojson }};
     let currentAnp = {{ default_anp | tojson }};
     let activeRunId = null;
     let pollTimer = null;
+    let framePollTimer = null;
     let elapsedTimer = null;
     let runStartedMs = 0;
 
@@ -457,7 +505,7 @@
       document.getElementById('roomSlug').value = c.room || '';
       document.getElementById('executedBy').value = c.executed_by || '';
       document.getElementById('commitSha').value = c.commit_sha || '';
-      document.getElementById('headedMode').checked = IS_HEADLESS_SERVER ? false : !!c.headed;
+      document.getElementById('headedMode').checked = CAN_HEADED ? !!c.headed : false;
       document.getElementById('apiKeyHint').textContent = c.has_external_api_key
         ? `Saved key: ${c.external_api_key_masked}`
         : 'No external API key saved yet.';
@@ -559,11 +607,83 @@
       elapsedTimer = setInterval(updateElapsed, 1000);
 
       showToast(`Started ${suiteId} — scrolling to Live Execution Console`);
+      if (data.run.headed) {
+        startFramePolling(activeRunId);
+      } else {
+        stopFramePolling(true);
+      }
       jumpToConsole();
 
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(pollActiveRun, 1000);
       pollActiveRun();
+    }
+
+    function startFramePolling(runId) {
+      const card = document.getElementById('liveBrowserCard');
+      const grid = document.getElementById('liveBrowserGrid');
+      const badge = document.getElementById('liveBrowserBadge');
+      card.style.display = 'block';
+      badge.textContent = 'LIVE';
+      badge.className = 'badge running';
+      grid.innerHTML = '<div class="subtitle">Waiting for bot browser windows...</div>';
+      if (framePollTimer) clearInterval(framePollTimer);
+      framePollTimer = setInterval(() => pollFrames(runId), 1500);
+      pollFrames(runId);
+    }
+
+    function stopFramePolling(hideCard = false) {
+      if (framePollTimer) {
+        clearInterval(framePollTimer);
+        framePollTimer = null;
+      }
+      if (hideCard) {
+        document.getElementById('liveBrowserCard').style.display = 'none';
+      }
+    }
+
+    async function pollFrames(runId) {
+      if (!runId) return;
+      try {
+        const res = await fetch(`/api/runs/${runId}/frames`);
+        const data = await res.json();
+        if (!data.ok || !data.enabled) return;
+        const card = document.getElementById('liveBrowserCard');
+        const grid = document.getElementById('liveBrowserGrid');
+        card.style.display = 'block';
+        const frames = data.frames || [];
+        if (!frames.length) return;
+        if (grid.querySelector('.subtitle')) {
+          grid.innerHTML = '';
+        }
+        for (const f of frames) {
+          let tile = grid.querySelector(`[data-frame-id="${f.id}"]`);
+          const imgUrl = `${f.url}?seq=${f.seq}`;
+          if (!tile) {
+            tile = document.createElement('div');
+            tile.className = 'preview-tile';
+            tile.setAttribute('data-frame-id', f.id);
+            tile.setAttribute('data-seq', String(f.seq));
+            tile.innerHTML = `
+              <div class="preview-tile-head">
+                <div><strong>${f.name}</strong> <span class="badge ok">LIVE</span></div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <span class="subtitle frame-ts">${f.updated_at}</span>
+                  <a href="${f.url}" target="_blank" rel="noopener">Open</a>
+                </div>
+              </div>
+              <img alt="${f.name}" src="${imgUrl}" />
+            `;
+            grid.appendChild(tile);
+          } else if (tile.getAttribute('data-seq') !== String(f.seq)) {
+            tile.setAttribute('data-seq', String(f.seq));
+            const img = tile.querySelector('img');
+            if (img) img.src = imgUrl;
+            const ts = tile.querySelector('.frame-ts');
+            if (ts) ts.textContent = f.updated_at;
+          }
+        }
+      } catch (_) {}
     }
 
     async function pollActiveRun() {
@@ -580,9 +700,20 @@
       badge.textContent = `${run.suite_id}: ${run.status}`;
       badge.className = 'badge ' + (run.status === 'passed' ? 'ok' : run.status === 'failed' ? 'fail' : 'running');
 
+      if (run.headed && !framePollTimer && run.status === 'running') {
+        startFramePolling(run.run_id);
+      }
+
       if (run.status !== 'running') {
         clearInterval(pollTimer);
         pollTimer = null;
+        if (run.headed) {
+          await pollFrames(run.run_id);
+          stopFramePolling(false);
+          const lbBadge = document.getElementById('liveBrowserBadge');
+          lbBadge.textContent = 'FINAL FRAME';
+          lbBadge.className = 'badge';
+        }
         if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
         document.getElementById('stopBtn').style.display = 'none';
         document.getElementById('runningBanner').style.display = 'none';

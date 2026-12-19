@@ -127,7 +127,13 @@ class NetemShaper:
 
         self._setup_done = True
 
-    async def launch_browser_in_netns(self, playwright_obj, launch_args: List[str], headed: bool = False):
+    async def launch_browser_in_netns(
+        self,
+        playwright_obj,
+        launch_args: List[str],
+        headed: bool = False,
+        display: Optional[str] = None,
+    ):
         """Launches Chromium inside the isolated Linux netns and connects Playwright via CDP."""
         self.setup_namespace()
         cdp_port = _pick_free_port(self.ns_ip)
@@ -161,6 +167,8 @@ class NetemShaper:
         ]
         if not headed:
             chrome_cmd.append("--headless=new")
+        elif not any(a.startswith("--window-size=") for a in launch_args):
+            chrome_cmd.append("--window-size=1280,800")
         chrome_cmd.extend(launch_args)
         chrome_cmd.append("about:blank")
 
@@ -193,10 +201,12 @@ class NetemShaper:
             stderr=subprocess.DEVNULL,
         )
 
+        proc_env = {**os.environ, "DISPLAY": display} if display else None
         self._browser_proc = subprocess.Popen(
             chrome_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=proc_env,
         )
 
         # Wait until CDP HTTP endpoint inside netns is listening and resolve websocket URL
