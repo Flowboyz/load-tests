@@ -62,7 +62,7 @@ class ANPNetworkProfilesScenario(BaseScenario):
         profiles = config.anp_profiles
 
         async with BrowserHarness(config, use_netem=True) as harness:
-            sender = await harness.create_participant("ANP Sender", shaped=False)
+            sender = await harness.create_participant("ANP Sender", shaped=True)
             receiver = await harness.create_participant("ANP Receiver", shaped=True)
             shaping_mode = receiver.shaper.mode if receiver.shaper else "cdp_fallback"
             log_cb(f"[ANP] Joining room '{room_id}' (network emulation mode: {shaping_mode})...")
@@ -103,7 +103,9 @@ class ANPNetworkProfilesScenario(BaseScenario):
 
                 if bot_id == "BOT-01":
                     passed = audio_ok and video_moving and (not notice_under_strong)
-                elif bot_id in ("BOT-02", "BOT-03"):
+                elif bot_id == "BOT-02":
+                    passed = audio_ok and video_moving and (not bool(notice.get("hasBanner")))
+                elif bot_id == "BOT-03":
                     passed = audio_ok and m["rx_audio_delta"] > 0
                 elif bot_id == "BOT-04":
                     passed = audio_ok
@@ -146,14 +148,35 @@ class ANPNetworkProfilesScenario(BaseScenario):
                     log_cb(f"[BOT-07] -> {bot_results[-1]['status']}: {bot_results[-1]['detail']}")
 
                 if "BOT-08" in selected:
+                    banner_shown = bool(notice_poor.get("hasBanner"))
                     dismissed = await receiver.dismiss_audio_only_notice()
+                    await asyncio.sleep(1.0)
+                    notice_after_dismiss = await receiver.detect_audio_only_notice()
+                    hid_after_dismiss = not bool(notice_after_dismiss.get("hasBannerText")) and not bool(notice_after_dismiss.get("hasRestoreButton"))
+
+                    # Reset back to Strong, then re-degrade to ANP-06 to verify the notice resets and reappears
                     await receiver.clear_network_profile()
                     await asyncio.sleep(settle_s)
+                    await receiver.apply_network_profile(poor_prof)
+                    await asyncio.sleep(settle_s + 2.0)
+                    notice_reset = await receiver.detect_audio_only_notice()
+                    reappeared_after_reset = bool(notice_reset.get("hasBannerText")) or bool(notice_reset.get("hasRestoreButton"))
+
+                    # Restore network and click Restore Video; require real decoded frames + inbound audio
+                    await receiver.clear_network_profile()
                     restored_clicked = await receiver.click_restore_video()
-                    await asyncio.sleep(2.5)
+                    await asyncio.sleep(settle_s)
                     m_rest = await measure_media_window(sender, receiver, wait_s=sample_s)
-                    video_back = (m_rest["frames_decoded_delta"] > 0 or m_rest["rx_video_delta"] > 0)
-                    b8_ok = video_back and (m_rest["rx_audio_delta"] > 0)
+                    video_back = m_rest["frames_decoded_delta"] > 0
+                    b8_ok = (
+                        banner_shown
+                        and dismissed
+                        and hid_after_dismiss
+                        and reappeared_after_reset
+                        and restored_clicked
+                        and video_back
+                        and (m_rest["rx_audio_delta"] > 0)
+                    )
                     bot_results.append({
                         "bot_id": "BOT-08",
                         "profile": "Dismiss/Reset/Restore",
@@ -161,7 +184,8 @@ class ANPNetworkProfilesScenario(BaseScenario):
                         "status": "PASS" if b8_ok else "FAIL",
                         "mode": shaping_mode,
                         "detail": (
-                            f"dismissClicked={dismissed}, restoreClicked={restored_clicked}, "
+                            f"bannerShown={banner_shown}, dismissClicked={dismissed}, hidAfterDismiss={hid_after_dismiss}, "
+                            f"reappearedAfterReset={reappeared_after_reset}, restoreClicked={restored_clicked}, "
                             f"videoFrames+={m_rest['frames_decoded_delta']}, rxAudio+={m_rest['rx_audio_delta']}"
                         ),
                     })
@@ -178,6 +202,7 @@ class ANPNetworkProfilesScenario(BaseScenario):
 
                 for d_sec in durations:
                     log_cb(f"[BOT-05] Returning to healthy baseline before independent {d_sec}s outage...")
+                    await sender.clear_network_profile()
                     await receiver.clear_network_profile()
                     await asyncio.sleep(3.0)
 
@@ -185,8 +210,9 @@ class ANPNetworkProfilesScenario(BaseScenario):
                     if pre["rx_audio_delta"] <= 0:
                         log_cb(f"[BOT-05] Baseline pre-check warning before {d_sec}s drop (rx+={pre['rx_audio_delta']})")
 
-                    log_cb(f"[BOT-05] Executing {d_sec}s blackout ({shaping_mode})...")
-                    await sender.simulate_network_drop(float(d_sec))
+                    sender_mode = sender.shaper.mode if sender.shaper else "cdp_fallback"
+                    log_cb(f"[BOT-05] Executing {d_sec}s blackout ({sender_mode})...")
+                    drop_mode = await sender.simulate_network_drop(float(d_sec))
                     await asyncio.sleep(4.0 if quick else 6.0)
 
                     # Check Retry Connection if recovery UI is visible
@@ -200,11 +226,22 @@ class ANPNetworkProfilesScenario(BaseScenario):
                     r_roster = await receiver.get_participant_roster_check()
                     fault = classify_audio_fault(post["tx_audio_delta"], post["rx_audio_delta"], post["receiver"], post["sender"])
 
-                    sig_reconnected = s_roster["count"] > 0 and r_roster["count"] > 0
+                    sig_reconnected = bool(s_roster["connected"] and r_roster["connected"])
                     producer_restored = s_roster["hasLocalAudioProducer"] or post["tx_audio_delta"] > 0
                     rx_resumed = post["rx_audio_delta"] > 0
                     audio_playable = fault == "Healthy (No Fault)"
-                    no_dupes = (s_roster["duplicateIds"] == 0) and (r_roster["duplicateIds"] == 0)
+                    no_dupes = (
+                        s_roster["duplicateIds"] == 0
+                        and r_roster["duplicateIds"] == 0
+                        and s_roster["duplicateSelfCount"] == 0
+                        and r_roster["duplicateSelfCount"] == 0
+                    )
+                    dupes = max(
+                        s_roster["duplicateIds"],
+                        r_roster["duplicateIds"],
+                        s_roster["duplicateSelfCount"],
+                        r_roster["duplicateSelfCount"],
+                    )
 
                     # WebSocket reconnection alone is NOT a PASS
                     outage_ok = all([sig_reconnected, producer_restored, rx_resumed, audio_playable, no_dupes])
@@ -214,16 +251,17 @@ class ANPNetworkProfilesScenario(BaseScenario):
                     outage_results.append({
                         "duration_s": d_sec,
                         "status": "PASS" if outage_ok else "FAIL",
+                        "drop_mode": drop_mode,
                         "signaling_ok": sig_reconnected,
                         "producer_ok": producer_restored,
                         "rx_packets_delta": post["rx_audio_delta"],
                         "playback_fault": fault,
                         "retry_clicked": retry_clicked,
-                        "duplicates": max(s_roster["duplicateIds"], r_roster["duplicateIds"]),
+                        "duplicates": dupes,
                     })
                     log_cb(
                         f"[BOT-05] {d_sec}s -> {outage_results[-1]['status']} "
-                        f"(sig={sig_reconnected}, prod={producer_restored}, rx+={post['rx_audio_delta']}, fault={fault}, dupes={outage_results[-1]['duplicates']})"
+                        f"(mode={drop_mode}, sig={sig_reconnected}, prod={producer_restored}, rx+={post['rx_audio_delta']}, fault={fault}, dupes={dupes})"
                     )
 
                 bot_results.append({

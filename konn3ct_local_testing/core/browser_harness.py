@@ -432,22 +432,72 @@ class BrowserParticipant:
         return await self.page.evaluate(
             """() => {
                 const body = (document.body?.innerText || '');
-                const hasBanner = /audio[- ]only|low[- ]data mode|video (disabled|suppressed|paused) due to poor/i.test(body);
-                const restoreBtn = Array.from(document.querySelectorAll('button')).find(b => /restore video/i.test(b.innerText || ''));
-                const dismissBtn = Array.from(document.querySelectorAll('button')).find(b => /dismiss/i.test(b.innerText || '') || /dismiss audio/i.test(b.getAttribute('aria-label') || ''));
+                const hasBannerText = /audio[- ]only|low[- ]data mode|video (disabled|suppressed|paused) (due to poor|for voice clarity)/i.test(body);
+                const btns = Array.from(document.querySelectorAll('button')).filter(b => b.offsetParent !== null);
+                const restoreBtn = btns.find(b => /restore video/i.test(b.innerText || '')) || null;
+                const isDismiss = (b) => {
+                    const t = (b.innerText || '').trim();
+                    const a = (b.getAttribute('aria-label') || '');
+                    return /dismiss/i.test(t) || /dismiss/i.test(a) || t === '✕' || t === '×';
+                };
                 const meetingCtx = window.__KONN3CT_MEETING__;
                 const audioOnlyFlag = Boolean(window.__KONN3CT_WEBRTC__?.isAudioOnlyMode || meetingCtx?.isAudioOnlyMode);
+                let dismissBtn = null;
+                if (restoreBtn) {
+                    let node = restoreBtn.parentElement;
+                    for (let i = 0; i < 4 && node && !dismissBtn; i++, node = node.parentElement) {
+                        dismissBtn = Array.from(node.querySelectorAll('button')).find(
+                            b => b.offsetParent !== null && b !== restoreBtn && isDismiss(b)
+                        ) || null;
+                    }
+                }
+                if (!dismissBtn && (hasBannerText || audioOnlyFlag)) {
+                    dismissBtn = btns.find(b => b !== restoreBtn && isDismiss(b)) || null;
+                }
                 return {
-                    hasBanner: hasBanner || audioOnlyFlag,
-                    hasRestoreButton: Boolean(restoreBtn && restoreBtn.offsetParent !== null),
-                    hasDismissButton: Boolean(dismissBtn && dismissBtn.offsetParent !== null),
+                    hasBanner: hasBannerText || audioOnlyFlag,
+                    hasBannerText,
+                    hasRestoreButton: Boolean(restoreBtn),
+                    hasDismissButton: Boolean(dismissBtn),
                     audioOnlyFlag
                 };
             }"""
         )
 
     async def dismiss_audio_only_notice(self) -> bool:
-        btn = self.page.locator('button:has-text("Dismiss"), button[aria-label*="Dismiss audio" i]').first
+        found_in_banner = await self.page.evaluate(
+            """() => {
+                document.querySelectorAll('[data-qa-ao-dismiss]').forEach(el => el.removeAttribute('data-qa-ao-dismiss'));
+                const btns = Array.from(document.querySelectorAll('button')).filter(b => b.offsetParent !== null);
+                const isDismiss = (b) => {
+                    const t = (b.innerText || '').trim();
+                    const a = (b.getAttribute('aria-label') || '');
+                    return /dismiss/i.test(t) || /dismiss/i.test(a) || t === '✕' || t === '×';
+                };
+                const restoreBtn = btns.find(b => /restore video/i.test(b.innerText || ''));
+                if (restoreBtn) {
+                    let node = restoreBtn.parentElement;
+                    for (let i = 0; i < 4 && node; i++, node = node.parentElement) {
+                        const match = Array.from(node.querySelectorAll('button')).find(
+                            b => b.offsetParent !== null && b !== restoreBtn && isDismiss(b)
+                        );
+                        if (match) {
+                            match.setAttribute('data-qa-ao-dismiss', '1');
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }"""
+        )
+        if found_in_banner:
+            btn = self.page.locator('[data-qa-ao-dismiss="1"]').first
+            if await btn.count() > 0 and await btn.is_visible():
+                await btn.click()
+                return True
+        btn = self.page.locator(
+            'button:has-text("Dismiss"), button[aria-label*="Dismiss audio" i], button[aria-label*="Dismiss" i], button:has-text("✕"), button:has-text("×")'
+        ).first
         if await btn.count() > 0 and await btn.is_visible():
             await btn.click()
             return True
@@ -469,19 +519,58 @@ class BrowserParticipant:
 
     async def get_participant_roster_check(self) -> Dict[str, Any]:
         return await self.page.evaluate(
-            """() => {
+            r"""(selfName) => {
+                const body = (document.body?.innerText || '');
                 const ctx = window.__KONN3CT_MEETING__;
                 const parts = Array.isArray(ctx?.participants) ? ctx.participants : [];
                 const names = parts.map(p => (p.name || '').trim()).filter(Boolean);
                 const ids = parts.map(p => p.participantId || p.id).filter(Boolean);
+
+                const webrtc = window.__KONN3CT_WEBRTC__;
+                const wsOpen = Boolean(webrtc?.ws && webrtc.ws.readyState === 1);
+                const domMatch = body.match(/Meeting\s*[·•]\s*(\d+)\s*participant/i);
+                const domCount = domMatch ? Number(domMatch[1]) : 0;
+                const count = parts.length || domCount;
+
+                const hasConnFailed = /Connection Failed/i.test(body);
+                const hasReconnecting = /\bReconnecting\b/i.test(body);
+                const hasConnectedText = /\bConnected\b/i.test(body) && !/\bDisconnected\b/i.test(body) && !hasConnFailed && !hasReconnecting;
+                const connected = (wsOpen || hasConnectedText) && !hasConnFailed && !hasReconnecting && (count > 0);
+
+                const selfLower = (selfName || '').trim().toLowerCase();
+                const leafMatches = Array.from(document.querySelectorAll('span, div, p')).filter((el) => {
+                    if (el.offsetParent === null) return false;
+                    const txt = (el.innerText || '').trim();
+                    if (!txt || txt.length > 80) return false;
+                    const matchesSelf = (selfLower && txt.toLowerCase() === selfLower) || /\(you\)/i.test(txt);
+                    if (!matchesSelf) return false;
+                    return !Array.from(el.children).some((c) => {
+                        const ct = (c.innerText || '').trim();
+                        return (selfLower && ct.toLowerCase() === selfLower) || /\(you\)/i.test(ct);
+                    });
+                });
+                let selfNameTileCount = 0;
+                if (selfLower) {
+                    const exactSelf = leafMatches.filter(el => (el.innerText || '').trim().toLowerCase() === selfLower);
+                    const youBadges = leafMatches.filter(el => /\(you\)/i.test((el.innerText || '').trim()));
+                    selfNameTileCount = Math.max(exactSelf.length, youBadges.length);
+                } else {
+                    selfNameTileCount = leafMatches.length;
+                }
+                const duplicateSelfCount = Math.max(0, selfNameTileCount - 1);
+
                 return {
-                    count: parts.length,
+                    count,
+                    connected,
+                    wsOpen,
                     uniqueIds: new Set(ids).size,
                     duplicateIds: ids.length - new Set(ids).size,
+                    duplicateSelfCount,
                     duplicateNames: names.length - new Set(names).size,
-                    hasLocalAudioProducer: Boolean(window.__KONN3CT_WEBRTC__?.localAudioProducer && !window.__KONN3CT_WEBRTC__?.localAudioProducer?.closed)
+                    hasLocalAudioProducer: Boolean(webrtc?.localAudioProducer && !webrtc?.localAudioProducer?.closed)
                 };
-            }"""
+            }""",
+            self.name,
         )
 
     async def collect_telemetry(self) -> Dict[str, Any]:
