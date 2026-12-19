@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List
@@ -62,8 +63,9 @@ class ANPNetworkProfilesScenario(BaseScenario):
         profiles = config.anp_profiles
 
         async with BrowserHarness(config, use_netem=True) as harness:
-            sender = await harness.create_participant("ANP Sender", shaped=True)
-            receiver = await harness.create_participant("ANP Receiver", shaped=True)
+            run_tag = uuid.uuid4().hex[:4]
+            sender = await harness.create_participant(f"ANP Sender {run_tag}", shaped=True)
+            receiver = await harness.create_participant(f"ANP Receiver {run_tag}", shaped=True)
             shaping_mode = receiver.shaper.mode if receiver.shaper else "cdp_fallback"
             log_cb(f"[ANP] Joining room '{room_id}' (network emulation mode: {shaping_mode})...")
 
@@ -133,8 +135,15 @@ class ANPNetworkProfilesScenario(BaseScenario):
             if "BOT-07" in selected or "BOT-08" in selected:
                 poor_prof = profiles.get("ANP-06") or profiles.get("ANP-04", {})
                 await receiver.apply_network_profile(poor_prof)
-                await asyncio.sleep(settle_s + 2.0)
-                notice_poor = await receiver.detect_audio_only_notice()
+                notice_poor = {}
+                poll_deadline = time.monotonic() + 15.0
+                while True:
+                    notice_poor = await receiver.detect_audio_only_notice()
+                    if notice_poor.get("hasBannerText") or notice_poor.get("hasBanner"):
+                        break
+                    if time.monotonic() >= poll_deadline:
+                        break
+                    await asyncio.sleep(1.5)
                 if "BOT-07" in selected:
                     b7_ok = (not notice_under_strong) and bool(notice_poor.get("hasBanner"))
                     bot_results.append({
@@ -148,21 +157,42 @@ class ANPNetworkProfilesScenario(BaseScenario):
                     log_cb(f"[BOT-07] -> {bot_results[-1]['status']}: {bot_results[-1]['detail']}")
 
                 if "BOT-08" in selected:
-                    banner_shown = bool(notice_poor.get("hasBanner"))
+                    banner_shown = bool(notice_poor.get("hasBannerText") or notice_poor.get("hasBanner"))
                     dismissed = await receiver.dismiss_audio_only_notice()
                     await asyncio.sleep(1.0)
                     notice_after_dismiss = await receiver.detect_audio_only_notice()
                     hid_after_dismiss = not bool(notice_after_dismiss.get("hasBannerText")) and not bool(notice_after_dismiss.get("hasRestoreButton"))
 
-                    # Reset back to Strong, then re-degrade to ANP-06 to verify the notice resets and reappears
+                    # Clear shaping and wait for STD-RTC v1.2 upgrade dwell (~44s) until degradationStage resets to 'normal'
                     await receiver.clear_network_profile()
-                    await asyncio.sleep(settle_s)
-                    await receiver.apply_network_profile(poor_prof)
-                    await asyncio.sleep(settle_s + 2.0)
-                    notice_reset = await receiver.detect_audio_only_notice()
-                    reappeared_after_reset = bool(notice_reset.get("hasBannerText")) or bool(notice_reset.get("hasRestoreButton"))
+                    log_cb("[BOT-08] Waiting for STD-RTC upgrade dwell to reset degradationStage -> normal (up to 65s)...")
+                    reset_start = time.monotonic()
+                    reset_to_normal = False
+                    reset_deadline = reset_start + 65.0
+                    while True:
+                        notice_chk = await receiver.detect_audio_only_notice()
+                        if notice_chk.get("degradationStage") == "normal":
+                            reset_to_normal = True
+                            break
+                        if time.monotonic() >= reset_deadline:
+                            break
+                        await asyncio.sleep(2.0)
+                    reset_elapsed_s = time.monotonic() - reset_start
 
-                    # Restore network and click Restore Video; require real decoded frames + inbound audio
+                    # Re-degrade to ANP-06 and poll up to 20s for the notice to reappear
+                    await receiver.apply_network_profile(poor_prof)
+                    reappeared_after_reset = False
+                    reappear_deadline = time.monotonic() + 20.0
+                    while True:
+                        notice_reset = await receiver.detect_audio_only_notice()
+                        if notice_reset.get("hasBannerText") or notice_reset.get("hasRestoreButton"):
+                            reappeared_after_reset = True
+                            break
+                        if time.monotonic() >= reappear_deadline:
+                            break
+                        await asyncio.sleep(1.5)
+
+                    # Clear shaping and immediately click Restore Video while the reappeared banner is still visible
                     await receiver.clear_network_profile()
                     restored_clicked = await receiver.click_restore_video()
                     await asyncio.sleep(settle_s)
@@ -172,6 +202,7 @@ class ANPNetworkProfilesScenario(BaseScenario):
                         banner_shown
                         and dismissed
                         and hid_after_dismiss
+                        and reset_to_normal
                         and reappeared_after_reset
                         and restored_clicked
                         and video_back
@@ -185,6 +216,7 @@ class ANPNetworkProfilesScenario(BaseScenario):
                         "mode": shaping_mode,
                         "detail": (
                             f"bannerShown={banner_shown}, dismissClicked={dismissed}, hidAfterDismiss={hid_after_dismiss}, "
+                            f"resetToNormal={reset_to_normal}({reset_elapsed_s:.1f}s), "
                             f"reappearedAfterReset={reappeared_after_reset}, restoreClicked={restored_clicked}, "
                             f"videoFrames+={m_rest['frames_decoded_delta']}, rxAudio+={m_rest['rx_audio_delta']}"
                         ),

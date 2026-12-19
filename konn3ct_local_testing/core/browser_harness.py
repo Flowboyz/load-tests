@@ -430,9 +430,13 @@ class BrowserParticipant:
 
     async def detect_audio_only_notice(self) -> Dict[str, Any]:
         return await self.page.evaluate(
-            """() => {
+            r"""() => {
                 const body = (document.body?.innerText || '');
-                const hasBannerText = /audio[- ]only|low[- ]data mode|video (disabled|suppressed|paused) (due to poor|for voice clarity)/i.test(body);
+                const bannerEl = document.querySelector('[data-testid="weak-connection-banner"]');
+                const degradationStage = window.__KONN3CT_WEBRTC__?.degradationStage || null;
+                const hasBannerText =
+                    Boolean(bannerEl && bannerEl.offsetParent !== null) ||
+                    /audio[- ]only|low[- ]data mode|video (disabled|suppressed|paused) (due to poor|for voice clarity)/i.test(body);
                 const btns = Array.from(document.querySelectorAll('button')).filter(b => b.offsetParent !== null);
                 const restoreBtn = btns.find(b => /restore video/i.test(b.innerText || '')) || null;
                 const isDismiss = (b) => {
@@ -441,7 +445,11 @@ class BrowserParticipant:
                     return /dismiss/i.test(t) || /dismiss/i.test(a) || t === '✕' || t === '×';
                 };
                 const meetingCtx = window.__KONN3CT_MEETING__;
-                const audioOnlyFlag = Boolean(window.__KONN3CT_WEBRTC__?.isAudioOnlyMode || meetingCtx?.isAudioOnlyMode);
+                const audioOnlyFlag = Boolean(
+                    window.__KONN3CT_WEBRTC__?.isAudioOnlyMode ||
+                    meetingCtx?.isAudioOnlyMode ||
+                    degradationStage === 'audio_only'
+                );
                 let dismissBtn = null;
                 if (restoreBtn) {
                     let node = restoreBtn.parentElement;
@@ -459,12 +467,17 @@ class BrowserParticipant:
                     hasBannerText,
                     hasRestoreButton: Boolean(restoreBtn),
                     hasDismissButton: Boolean(dismissBtn),
-                    audioOnlyFlag
+                    audioOnlyFlag,
+                    degradationStage
                 };
             }"""
         )
 
     async def dismiss_audio_only_notice(self) -> bool:
+        direct_btn = self.page.locator('[data-testid="weak-connection-banner"] button[aria-label*="Dismiss" i]').first
+        if await direct_btn.count() > 0 and await direct_btn.is_visible():
+            await direct_btn.click()
+            return True
         found_in_banner = await self.page.evaluate(
             """() => {
                 document.querySelectorAll('[data-qa-ao-dismiss]').forEach(el => el.removeAttribute('data-qa-ao-dismiss'));
@@ -521,21 +534,23 @@ class BrowserParticipant:
         return await self.page.evaluate(
             r"""(selfName) => {
                 const body = (document.body?.innerText || '');
+                const headerText = (document.querySelector('header')?.innerText || '');
                 const ctx = window.__KONN3CT_MEETING__;
                 const parts = Array.isArray(ctx?.participants) ? ctx.participants : [];
                 const names = parts.map(p => (p.name || '').trim()).filter(Boolean);
                 const ids = parts.map(p => p.participantId || p.id).filter(Boolean);
 
                 const webrtc = window.__KONN3CT_WEBRTC__;
+                const degradationStage = webrtc?.degradationStage || null;
                 const wsOpen = Boolean(webrtc?.ws && webrtc.ws.readyState === 1);
                 const domMatch = body.match(/Meeting\s*[·•]\s*(\d+)\s*participant/i);
                 const domCount = domMatch ? Number(domMatch[1]) : 0;
                 const count = parts.length || domCount;
 
                 const hasConnFailed = /Connection Failed/i.test(body);
-                const hasReconnecting = /\bReconnecting\b/i.test(body);
-                const hasConnectedText = /\bConnected\b/i.test(body) && !/\bDisconnected\b/i.test(body) && !hasConnFailed && !hasReconnecting;
-                const connected = (wsOpen || hasConnectedText) && !hasConnFailed && !hasReconnecting && (count > 0);
+                const hasLocalReconnecting = (degradationStage === 'disconnected') || /\bReconnecting\b/i.test(headerText);
+                const hasHeaderConnected = /\bConnected\b/i.test(headerText) && !/\bDisconnected\b/i.test(headerText) && !hasConnFailed && !hasLocalReconnecting;
+                const connected = (wsOpen || hasHeaderConnected) && !hasConnFailed && !hasLocalReconnecting && (count > 0);
 
                 const selfLower = (selfName || '').trim().toLowerCase();
                 const leafMatches = Array.from(document.querySelectorAll('span, div, p')).filter((el) => {
@@ -563,6 +578,7 @@ class BrowserParticipant:
                     count,
                     connected,
                     wsOpen,
+                    degradationStage,
                     uniqueIds: new Set(ids).size,
                     duplicateIds: ids.length - new Set(ids).size,
                     duplicateSelfCount,
