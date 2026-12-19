@@ -238,14 +238,21 @@ class NetemShaper:
         if self.use_netem:
             half_delay = max(0.0, rtt_ms / 2.0)
             half_jitter = max(0.0, jitter_ms / 2.0)
+            limit = 150 if min(down_kbps, up_kbps) < 500 else 500
+
+            # Delete existing handle 20: first so any stale rate, loss, or buffered queue is completely flushed
+            _cmd(["tc", "qdisc", "del", "dev", self.veth_host, "parent", "1:2", "handle", "20:"], check=False)
+            _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "del", "dev", self.veth_ns, "parent", "1:2", "handle", "20:"], check=False)
 
             down_cmd = [
-                "tc", "qdisc", "change", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem",
+                "tc", "qdisc", "add", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem",
+                "limit", str(limit),
                 "delay", f"{half_delay:.1f}ms", f"{half_jitter:.1f}ms", "rate", f"{down_kbps}kbit",
             ]
             up_cmd = [
                 "ip", "netns", "exec", self.ns_name,
-                "tc", "qdisc", "change", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem",
+                "tc", "qdisc", "add", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem",
+                "limit", str(limit),
                 "delay", f"{half_delay:.1f}ms", f"{half_jitter:.1f}ms", "rate", f"{up_kbps}kbit",
             ]
             if loss_pct > 0:
@@ -261,6 +268,7 @@ class NetemShaper:
                 "rtt_ms": rtt_ms,
                 "jitter_ms": jitter_ms,
                 "loss_pct": loss_pct,
+                "limit": limit,
             }
 
         if self._cdp_session is not None:
@@ -279,8 +287,10 @@ class NetemShaper:
     async def clear_shaping(self) -> None:
         """Restores full unshaped network conditions."""
         if self.use_netem and self._setup_done:
-            _cmd(["tc", "qdisc", "change", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=False)
-            _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "change", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=False)
+            _cmd(["tc", "qdisc", "del", "dev", self.veth_host, "parent", "1:2", "handle", "20:"], check=False)
+            _cmd(["tc", "qdisc", "add", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=True)
+            _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "del", "dev", self.veth_ns, "parent", "1:2", "handle", "20:"], check=False)
+            _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "add", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=True)
             return
 
         if self._cdp_session is not None:
