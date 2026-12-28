@@ -207,11 +207,12 @@
       </div>
 
       <div class="card" id="consoleCard">
-        <div class="row" style="margin-bottom:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
           <h2 style="margin:0;">Live Execution Console &amp; Release Gate</h2>
-          <div style="text-align:right;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span id="activeRunBadge" class="badge">Idle</span>
-            <button id="stopBtn" class="danger" style="display:none;margin-left:6px;" onclick="stopActiveRun()">Stop</button>
+            <button type="button" id="copyLogsBtn" class="secondary" onclick="copyLiveLogs()">Copy Logs</button>
+            <button id="stopBtn" class="danger" style="display:none;" onclick="stopActiveRun()">Stop</button>
           </div>
         </div>
         <div class="kpi-row" id="gateKpis">
@@ -279,7 +280,14 @@
       </div>
 
       <div class="card" id="previewCard" style="display:none;">
-        <h2 id="previewTitle">Report Preview</h2>
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+          <h2 id="previewTitle" style="margin:0;">Report Preview</h2>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" id="copyPreviewBtn" class="secondary" onclick="copyPreview()">Copy</button>
+            <a id="downloadPreviewLink" class="badge" href="#" download style="display:none;padding:6px 10px;text-decoration:none;">Download</a>
+            <button type="button" class="secondary" onclick="document.getElementById('previewCard').style.display='none'">Close</button>
+          </div>
+        </div>
         <pre id="previewContent" class="logbox" style="height:340px;"></pre>
       </div>
     </div>
@@ -546,11 +554,71 @@
         tb.appendChild(tr);
       }
     }
+    async function copyTextToClipboard(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (_) {}
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      try {
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        return document.execCommand('copy');
+      } catch (_) {
+        return false;
+      } finally {
+        document.body.removeChild(ta);
+      }
+    }
+    async function copyElementText(elId, btnId, defaultLabel, toastLabel) {
+      const el = document.getElementById(elId);
+      const btn = document.getElementById(btnId);
+      const text = el ? (el.textContent || '') : '';
+      if (!text) {
+        showToast(`Nothing to copy from ${toastLabel}.`);
+        return;
+      }
+      const ok = await copyTextToClipboard(text);
+      if (ok) {
+        if (btn) {
+          btn.textContent = 'Copied!';
+          clearTimeout(btn._copyTimer);
+          btn._copyTimer = setTimeout(() => { btn.textContent = defaultLabel; }, 1800);
+        }
+        showToast(`Copied ${toastLabel} to clipboard.`);
+      } else {
+        showToast(`Copy failed — please select and copy ${toastLabel} manually.`);
+      }
+    }
+    function copyPreview() {
+      const title = document.getElementById('previewTitle').textContent || 'report';
+      return copyElementText('previewContent', 'copyPreviewBtn', 'Copy', title);
+    }
+    function copyLiveLogs() {
+      return copyElementText('liveLogs', 'copyLogsBtn', 'Copy Logs', 'live console logs');
+    }
     async function previewReport(folder, file) {
-      const txt = await (await fetch(`/reports/${folder}/${file}`)).text();
+      const url = `/reports/${folder}/${file}`;
+      const txt = await (await fetch(url)).text();
       document.getElementById('previewCard').style.display = 'block';
       document.getElementById('previewTitle').textContent = `${folder} / ${file}`;
       document.getElementById('previewContent').textContent = txt;
+      const dl = document.getElementById('downloadPreviewLink');
+      if (dl) {
+        dl.href = url;
+        dl.download = file;
+        dl.style.display = 'inline-block';
+      }
       document.getElementById('previewCard').scrollIntoView({ behavior: 'smooth' });
     }
     async function loadHistory() {
