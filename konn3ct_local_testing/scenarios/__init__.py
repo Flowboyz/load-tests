@@ -4,25 +4,36 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
+from scenarios.advanced_netem_recovery import AdvancedNetEmRecoveryScenario
 from scenarios.anp_network_profiles import ANPNetworkProfilesScenario
 from scenarios.base import BaseScenario
+from scenarios.customer_journeys import CustomerJourneysScenario
+from scenarios.cx_notifications_a11y import CXNotificationsA11yScenario
 from scenarios.hf001_two_party_audio import HF001TwoPartyAudioScenario
+from scenarios.hf0025_escaped_defects import HF0025EscapedDefectsScenario
 from scenarios.hf002_video_recovery import HF002VideoRecoveryScenario
 from scenarios.local_bot_load import LocalBotLoadScenario
+from scenarios.multi_participant_recovery import MultiParticipantRecoveryScenario
 from scenarios.network_resilience import NetworkResilienceScenario
+from scenarios.physical_device_tracker import PhysicalDeviceTrackerScenario
 from scenarios.signaling_interactions import SignalingInteractionsScenario
 from scenarios.soak_test import SoakTestScenario
 from scenarios.video_and_screenshare import VideoAndScreenShareScenario
 
-# Add new developer/QA scenarios here (see scenarios/template_scenario.py)
 SCENARIO_LIST: List[BaseScenario] = [
+    HF0025EscapedDefectsScenario(),
     HF001TwoPartyAudioScenario(),
-    ANPNetworkProfilesScenario(),
     HF002VideoRecoveryScenario(),
+    ANPNetworkProfilesScenario(),
+    AdvancedNetEmRecoveryScenario(),
+    CXNotificationsA11yScenario(),
+    MultiParticipantRecoveryScenario(),
+    CustomerJourneysScenario(),
     SoakTestScenario(),
     VideoAndScreenShareScenario(),
     SignalingInteractionsScenario(),
     NetworkResilienceScenario(),
+    PhysicalDeviceTrackerScenario(),
     LocalBotLoadScenario(),
 ]
 

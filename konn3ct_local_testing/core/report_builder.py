@@ -1,14 +1,17 @@
-"""Report builder generating KV12-11-redacted Markdown & JSON reports."""
+"""Canonical report builder emitting reconciled report.md, results.json, execution_manifest.json, and coverage_matrix.json."""
 
 from __future__ import annotations
 
 import datetime
 import json
+import re
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List
 
 from core.config import BASE_DIR, TargetConfig
 from core.redactor import redact_obj, redact_text
+from core.release_gate import evaluate_release_gate, normalize_status
 
 REPORTS_ROOT = BASE_DIR / "reports"
 
@@ -22,236 +25,364 @@ def create_run_dir(suite_id: str) -> Path:
 
 
 def _secret_list(config: TargetConfig) -> List[str]:
-    secrets = []
-    if config.external_api_key:
-        secrets.append(config.external_api_key)
-    return secrets
+    return [config.external_api_key] if config.external_api_key else []
 
 
-def build_hf001_markdown(config: TargetConfig, result: Dict[str, Any]) -> str:
-    """Renders the HF001.1 Live Two-Party Audio Reproduction & Telemetry Report."""
-    now_str = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
-    room_id = result.get("room_id", config.room)
-    status = result.get("status", "UNKNOWN")
-    matrix = result.get("matrix", [])
-    rca_rows = result.get("rca_rows", [])
-    baseline = result.get("baseline_summary", {})
-    sfu = result.get("sfu_metrics", {})
+def _extract_canonical_checks(result: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Derives one canonical check list from any scenario result structure."""
+    if isinstance(result.get("checks"), list) and result["checks"]:
+        out = []
+        for idx, c in enumerate(result["checks"], 1):
+            out.append({
+                "id": c.get("id") or f"CHK-{idx:02d}",
+                "rtc_ids": c.get("rtc_ids") or [],
+                "name": c.get("name") or c.get("test") or f"Check {idx}",
+                "status": normalize_status(c.get("status", "")),
+                "failure_class": c.get("failure_class") or ("NONE" if normalize_status(c.get("status", "")) in ("PASS", "QUICK_SMOKE_PASS") else "APP_DEFECT"),
+                "recovery_s": c.get("recovery_s"),
+                "expected": c.get("expected") or "",
+                "actual": c.get("actual") or "",
+                "detail": c.get("detail") or "",
+            })
+        return out
 
+    out = []
+    if result.get("bot_results"):
+        for r in result["bot_results"]:
+            out.append({
+                "id": r.get("bot_id", "BOT"),
+                "rtc_ids": r.get("rtc_ids") or [],
+                "name": f"{r.get('bot_id')} {r.get('profile', '')}".strip(),
+                "status": normalize_status(r.get("status", "")),
+                "failure_class": r.get("failure_class") or ("NONE" if normalize_status(r.get("status", "")) in ("PASS", "QUICK_SMOKE_PASS") else "APP_DEFECT"),
+                "recovery_s": r.get("recovery_s"),
+                "expected": "",
+                "actual": "",
+                "detail": r.get("detail", ""),
+            })
+    elif result.get("rows"):
+        for idx, r in enumerate(result["rows"], 1):
+            out.append({
+                "id": r.get("id") or f"HF002-{idx:02d}",
+                "rtc_ids": r.get("rtc_ids") or [],
+                "name": r.get("test", f"Row {idx}"),
+                "status": normalize_status(r.get("status", "")),
+                "failure_class": r.get("failure_class") or ("NONE" if normalize_status(r.get("status", "")) in ("PASS", "QUICK_SMOKE_PASS") else "APP_DEFECT"),
+                "recovery_s": r.get("recovery_s"),
+                "expected": "",
+                "actual": "",
+                "detail": r.get("detail", ""),
+            })
+    elif result.get("matrix"):
+        for r in result["matrix"]:
+            combined = f"{r.get('ns_on', '')} | {r.get('ns_off', '')}"
+            if "PENDING HUMAN" in combined.upper():
+                st = "PENDING HUMAN DEVICE TEST"
+            elif "FAIL" in combined.upper():
+                st = "FAIL"
+            elif "PASS" in combined.upper():
+                st = "PASS"
+            else:
+                st = "SKIPPED"
+            out.append({
+                "id": f"HF001-S{r.get('num')}",
+                "rtc_ids": r.get("rtc_ids") or [],
+                "name": r.get("scenario", f"Scenario {r.get('num')}"),
+                "status": st,
+                "failure_class": "NONE" if st == "PASS" else ("PENDING_HUMAN" if st == "PENDING HUMAN DEVICE TEST" else "APP_DEFECT"),
+                "recovery_s": r.get("recovery_s"),
+                "expected": "",
+                "actual": "",
+                "detail": combined,
+            })
+    elif result.get("samples"):
+        for s in result["samples"]:
+            st = "PASS" if s.get("ok") else "FAIL"
+            out.append({
+                "id": f"SOAK-{s.get('tick', 0):03d}",
+                "rtc_ids": ["RTC-089", "RTC-090"],
+                "name": f"Soak Tick #{s.get('tick')} ({s.get('ts')})",
+                "status": st,
+                "failure_class": "NONE" if st == "PASS" else "APP_DEFECT",
+                "recovery_s": s.get("recovery_s"),
+                "expected": "",
+                "actual": "",
+                "detail": f"aud+={s.get('rx_audio_delta')} vid+={s.get('rx_video_delta')} fault={s.get('fault')} dupes={s.get('duplicates')}",
+            })
+    return out
+
+
+def _collect_screenshots(run_dir: Path) -> List[str]:
+    shot_dir = run_dir / "screenshots"
+    if not shot_dir.exists():
+        return []
+    return sorted(f"screenshots/{p.name}" for p in shot_dir.iterdir() if p.is_file())
+
+
+def _build_coverage_matrix(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    by_rtc: Dict[str, List[str]] = {}
+    for c in checks:
+        for rid in (c.get("rtc_ids") or []):
+            by_rtc.setdefault(rid, []).append(c["status"])
+    summary: Dict[str, str] = {}
+    for rid, sts in sorted(by_rtc.items()):
+        if "FAIL" in sts:
+            summary[rid] = "FAIL"
+        elif "BLOCKED" in sts:
+            summary[rid] = "BLOCKED"
+        elif "PENDING HUMAN DEVICE TEST" in sts:
+            summary[rid] = "PENDING HUMAN DEVICE TEST"
+        elif "SKIPPED" in sts:
+            summary[rid] = "SKIPPED"
+        else:
+            summary[rid] = "PASS"
+    return {"rtc_count": len(summary), "rtc_statuses": summary}
+
+
+def _build_markdown(record: Dict[str, Any]) -> str:
+    mode_label = "QUICK SMOKE (NOT Full Regression)" if record["execution_mode"] == "quick_smoke" else "FULL REGRESSION"
+    b = record["build_verification"]
+    sha_disp = (
+        f"`{b['verified_commit_sha']}` (**VERIFIED** via {b['source']})"
+        if b.get("verified")
+        else f"`{b.get('dashboard_reported_sha') or 'unspecified'}` (**UNVERIFIED** — {b.get('note', '')})"
+    )
+    cnt = record["counts"]
     lines = [
-        "# HF001.1 [HOTFIX-001] — Live Two-Party Audio Reproduction & Telemetry Report",
+        f"# {record['suite_name']} — Execution Report",
         "",
-        "## 1. Test Session & Build Details",
+        f"> **Execution Mode:** **{mode_label}**  ",
+        f"> **Overall Status:** **{record['status']}**  ",
+        f"> **Release Readiness Gate:** **{record['release_readiness']}**",
+        "",
+        "## 1. Execution Metadata & Build Traceability",
         "",
         "| Field | Value |",
         "|---|---|",
-        "| **NEOS Task** | HF001.1 [HOTFIX-001] — Task #2765 (Project 78) |",
-        "| **Requirement / UAT Traceability** | KV12-01, KV12-07 \\| UAT-03, UAT-07, UAT-11 |",
-        f"| **Environment** | `{config.env}` — `{config.frontend_url}` / `{config.api_url}` |",
-        "| **Related PRs** | `konn3ct_edge` PR #131 (`AudioRenderer` isolation), PR #135 (CI SCA unblock) |",
-        f"| **Deployed Commit SHA** | `{config.commit_sha or 'Local / Unspecified'}` |",
-        f"| **Staging Deploy Run / Image Digest** | `{config.deploy_ref or 'N/A'}` |",
-        f"| **Date & Time** | {now_str} |",
-        f"| **Executed By (Engineering)** | {config.executed_by} |",
-        f"| **Test Room ID / Correlation ID** | `{room_id}` |",
-        f"| **Sender Device & Browser** | {result.get('sender_browser', 'Chromium (Playwright Fake Mic)')} |",
-        f"| **Receiver Device & Browser** | {result.get('receiver_browser', 'Chromium (Playwright Receiver)')} |",
-        f"| **Overall Status** | **{status}** |",
+        f"| **Execution ID** | `{record['execution_id']}` |",
+        f"| **Suite ID** | `{record['suite_id']}` |",
+        f"| **Environment** | `{record['env']}` — `{record['frontend_url']}` / `{record['api_url']}` |",
+        f"| **Room** | `{record['room_id']}` |",
+        f"| **Timestamp** | `{record['timestamp']}` |",
+        f"| **Executed By** | {record['executed_by']} |",
+        f"| **Deployed Commit SHA** | {sha_disp} |",
+        f"| **Network Shaping Mode** | `{record['shaping_mode']}` |",
+        f"| **SFU Metrics Status** | `{record['sfu_metrics'].get('status', 'not_queried')}` |",
+        f"| **Average / Max Recovery (s)** | `{record['avg_recovery_s']}` / `{record['max_recovery_s']}` |",
         "",
-        "---",
+        "## 2. Canonical Summary Counts",
         "",
-        "## 2. Live Two-Party Scenario Matrix (Noise Suppression ON vs OFF)",
+        f"- **TOTAL:** {cnt['total']}",
+        f"- **PASS:** {cnt['pass']}",
+        f"- **FAIL:** {cnt['fail']}",
+        f"- **BLOCKED:** {cnt['blocked']}",
+        f"- **SKIPPED:** {cnt['skipped']}",
+        f"- **PENDING HUMAN DEVICE TEST:** {cnt['pending_human']}",
         "",
-        "| # | Scenario | Noise Suppression **ON** (Pass / Fail + Notes) | Noise Suppression **OFF** (Pass / Fail + Notes) | Timestamp & Evidence File |",
-        "|---|---|---|---|---|",
     ]
 
-    for row in matrix:
+    if record["blocking_reasons"]:
+        lines.extend(["### Gate Blocking Reasons", ""])
+        for reason in record["blocking_reasons"]:
+            lines.append(f"- {reason}")
+        lines.append("")
+
+    lines.extend([
+        "## 3. Detailed Test Checks",
+        "",
+        "| ID | RTC Ref | Check | Status | Class | Recovery (s) | Details |",
+        "|---|---|---|---|---|---|---|",
+    ])
+    for c in record["checks"]:
+        rtc_str = ", ".join(c.get("rtc_ids") or []) or "—"
+        rec_s = f"{c['recovery_s']:.2f}" if isinstance(c.get("recovery_s"), (int, float)) else "—"
+        detail_safe = str(c.get("detail") or "").replace("|", "\\|").replace("\n", " ")
         lines.append(
-            f"| {row['num']} | {row['scenario']} | {row['ns_on']} | {row['ns_off']} | {row['evidence']} |"
+            f"| `{c['id']}` | {rtc_str} | {c['name']} | **{c['status']}** | `{c['failure_class']}` | {rec_s} | {detail_safe} |"
         )
 
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## 3. Root-Cause Separation Log (Sender Failure vs. Receiver Playback Suspension vs. SFU)",
-            "",
-            "| Event / Scenario | Sender Mic Meter Moving? | Sender `outbound-rtp` `packetsSent` | SFU Producer / Consumer State | Receiver `inbound-rtp` `packetsReceived` | Receiver `<audio>` & `AudioContext` State | Fault Classification |",
-            "|---|---|---|---|---|---|---|",
-        ]
-    )
-
-    for r in rca_rows:
-        lines.append(
-            f"| {r['scenario']} | {r['mic_moving']} | {r['outbound_delta']} | {r['sfu_state']} | {r['inbound_delta']} | {r['playback_state']} | {r['classification']} |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "---",
-            "",
-            "## 4. Automated Baseline Summary (`konn3ct_local_testing`)",
-            "",
-            f"- **Target URLs:** `{config.frontend_url}` / `{config.api_url}`",
-            f"- **Check 1 — `connect-audio`:** {baseline.get('connect_audio', 'N/A')}",
-            f"- **Check 2 — `audio-isolation`:** {baseline.get('audio_isolation', 'N/A')}",
-            f"- **Baseline `AudioRenderer.play()` count:** {baseline.get('baseline_play_count', 'N/A')}",
-            f"- **Spurious `AudioRenderer.play()` calls during UI churn:** {baseline.get('churn_play_delta', 'N/A')} (Expected: 0)",
-            f"- **Audio error toasts / Page errors:** {baseline.get('console_errors', 0)} / {baseline.get('page_errors', 0)}",
-            f"- **SFU Metrics Capture Status:** `{sfu.get('status', 'not_run')}` — {sfu.get('note', '')}",
-            "",
-            "---",
-            "",
-            "## 5. Evidence & `KV12-11` PII Redaction Checklist",
-            "",
-            "- [x] Automated `results.json` and `report.md` generated in report folder",
-            "- [x] Automated `AudioRenderer` & `RTCPeerConnection.getStats()` telemetry captured",
-            f"- [{'x' if sfu.get('status') == 'ok' else ' '}] SFU room metrics JSON attached (`/meetings/{room_id}/metrics` & `/metrics/history`)",
-            "- [x] **`KV12-11` Redaction Verified:** Applied automated scrubbing for emails, JWTs, `x-api-key`, cookies, TURN credentials, and non-local IPs.",
-            "",
-            "---",
-            "",
-            "## 6. Summary Findings & Handover Notes (`DEC-005`)",
-            "",
-            f"- **Key Findings:** {result.get('summary', 'See scenario matrix and root-cause log above.')}",
-            f"- **Open Blockers / Follow-ups:** {result.get('follow_ups', 'Scenarios 6 (Bluetooth Device Switch) and 9 (Physical Mobile Autoplay) require physical device testing.')}",
-            "",
-            "> **Governance Notice (`DEC-005`):** This document records **Developer Staging / Local Verification evidence** only. It does **not** constitute Independent QA certification (`GOV-006`), 2nd protected-RTC code review, Product Acceptance (`GOV-004`), or Production Release GO.",
-        ]
-    )
-    return "\n".join(lines) + "\n"
-
-
-def build_generic_markdown(config: TargetConfig, suite_name: str, result: Dict[str, Any]) -> str:
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    lines = [
-        f"# {suite_name} — Execution Report",
-        "",
-        f"- **Environment:** `{config.env}` (`{config.frontend_url}` / `{config.api_url}`)",
-        f"- **Room:** `{result.get('room_id', config.room)}`",
-        f"- **Timestamp:** {now_str}",
-        f"- **Executed By:** {config.executed_by}",
-        f"- **Overall Status:** **{result.get('status', 'UNKNOWN')}**",
-        f"- **Summary:** {result.get('summary', '')}",
-        "",
-        "## Checks",
-        "",
-        "| Check | Status | Details |",
-        "|---|---|---|",
-    ]
-    for chk in result.get("checks", []):
-        lines.append(f"| {chk.get('name', '')} | {chk.get('status', '')} | {chk.get('detail', '')} |")
-
-    lines.extend(["", "---", "", "*All logs and payloads were scrubbed with KV12-11 redaction.*"])
-    return "\n".join(lines) + "\n"
-
-
-def build_anp_markdown(config: TargetConfig, result: Dict[str, Any]) -> str:
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    lines = [
-        "# BOT-01..08 — ANP Network Profiles, BOT-05 Outage & Audio-Only Report",
-        "",
-        f"- **Environment:** `{config.env}` (`{config.frontend_url}` / `{config.api_url}`)",
-        f"- **Commit SHA:** `{config.commit_sha or 'Unspecified'}`",
-        f"- **Room:** `{result.get('room_id', config.room)}`",
-        f"- **Network Shaping Mode:** `{result.get('shaping_mode', 'cdp_fallback')}`",
-        f"- **Timestamp:** {now_str}",
-        f"- **Overall Status:** **{result.get('status', 'UNKNOWN')}**",
-        "",
-        "## BOT Summary",
-        "",
-        "| Bot ID | Profile / Feature | Priority | Mode | Status | Details |",
-        "|---|---|---|---|---|---|",
-    ]
-    for r in result.get("bot_results", []):
-        lines.append(f"| {r.get('bot_id')} | {r.get('profile')} | {r.get('priority')} | {r.get('mode')} | {r.get('status')} | {r.get('detail')} |")
-
-    outages = result.get("outage_results") or []
+    outages = (record.get("raw_result") or {}).get("outage_results") or []
     if outages:
         lines.extend([
             "",
-            "## BOT-05 Independent Outage Recovery Breakdown",
+            "## 4. Network Outage Recovery Breakdown",
             "",
-            "| Outage | Status | Signaling OK | Producer Restored | Inbound Audio + | Playback / Fault | Retry Clicked | Duplicates |",
-            "|---|---|---|---|---|---|---|---|",
+            "| Outage (s) | Mode | Status | Signaling | Producer | Audio Δ | Video Δ | Fault | Recovery (s) | Dupes |",
+            "|---|---|---|---|---|---|---|---|---|---|",
         ])
         for o in outages:
+            rec_s = f"{o['recovery_s']:.2f}" if isinstance(o.get("recovery_s"), (int, float)) else "—"
             lines.append(
-                f"| {o['duration_s']}s | {o['status']} | {o['signaling_ok']} | {o['producer_ok']} | +{o['rx_packets_delta']} | {o['playback_fault']} | {o['retry_clicked']} | {o['duplicates']} |"
+                f"| {o.get('duration_s')} | `{o.get('drop_mode', '')}` | **{o.get('status')}** | {o.get('signaling_ok')} | "
+                f"{o.get('producer_ok')} | +{o.get('rx_packets_delta', 0)} | +{o.get('rx_video_delta', 0)} | "
+                f"{o.get('playback_fault', '')} | {rec_s} | {o.get('duplicates', 0)} |"
             )
 
-    lines.extend(["", "---", "", "*KV12-11 PII & credential redaction applied.*"])
+    if record["screenshots"]:
+        lines.extend(["", "## 5. Captured Screenshots", ""])
+        for s in record["screenshots"]:
+            lines.append(f"- `{s}`")
+
+    lines.extend([
+        "",
+        "---",
+        "",
+        f"*Summary:* {record.get('summary', '')}",
+        "",
+        "> *KV12-11 PII & credential redaction applied. Automated Web Audio FFT checks verify controlled test signal at the browser observation point, not physical speaker acoustics.*",
+    ])
     return "\n".join(lines) + "\n"
 
 
-def build_hf002_markdown(config: TargetConfig, result: Dict[str, Any]) -> str:
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    lines = [
-        "# HF002.4 + BOT-09..11 — Video Recovery & Bounded PLI Report",
-        "",
-        f"- **Environment:** `{config.env}` (`{config.frontend_url}` / `{config.api_url}`)",
-        f"- **Commit SHA:** `{config.commit_sha or 'Unspecified'}`",
-        f"- **Room:** `{result.get('room_id', config.room)}`",
-        f"- **Network Shaping Mode:** `{result.get('shaping_mode', 'cdp_fallback')}`",
-        f"- **Timestamp:** {now_str}",
-        f"- **Overall Status:** **{result.get('status', 'UNKNOWN')}**",
-        "",
-        "## HF002.4 Test Matrix",
-        "",
-        "| Test | Status | Verification Evidence |",
-        "|---|---|---|",
-    ]
-    for r in result.get("rows", []):
-        lines.append(f"| {r.get('test')} | {r.get('status')} | {r.get('detail')} |")
-
-    lines.extend(["", "---", "", "> **Governance Notice (`DEC-005`):** Automated telemetry complements human QA verification and does not replace Independent QA (`GOV-006`)."])
-    return "\n".join(lines) + "\n"
+def _reconcile_md_and_counts(md_text: str, counts: Dict[str, int]) -> bool:
+    expected = {
+        "TOTAL": counts["total"],
+        "PASS": counts["pass"],
+        "FAIL": counts["fail"],
+        "BLOCKED": counts["blocked"],
+        "SKIPPED": counts["skipped"],
+        "PENDING HUMAN DEVICE TEST": counts["pending_human"],
+    }
+    for label, val in expected.items():
+        m = re.search(rf"^- \*\*{re.escape(label)}:\*\*\s+(\d+)\s*$", md_text, re.M)
+        if not m or int(m.group(1)) != val:
+            return False
+    return True
 
 
-def build_soak_markdown(config: TargetConfig, result: Dict[str, Any]) -> str:
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    lines = [
-        "# BOT-12 — Long-Running Media Stability Soak Report",
-        "",
-        f"- **Environment:** `{config.env}` (`{config.frontend_url}`)",
-        f"- **Room:** `{result.get('room_id', config.room)}`",
-        f"- **Duration:** {result.get('soak_minutes', 0)} min",
-        f"- **Timestamp:** {now_str}",
-        f"- **Overall Status:** **{result.get('status', 'UNKNOWN')}**",
-        "",
-        "| # | Time | Audio + | Video + | Frames + | Fault | Duplicates | Errors |",
-        "|---|---|---|---|---|---|---|---|",
-    ]
-    for s in result.get("samples", []):
-        lines.append(
-            f"| {s['tick']} | {s['ts']} | +{s['rx_audio_delta']} | +{s['rx_video_delta']} | +{s['frames_decoded_delta']} | {s['fault']} | {s['duplicates']} | {s['console_errors']} |"
-        )
-    return "\n".join(lines) + "\n"
-
-
-def write_report(run_dir: Path, config: TargetConfig, suite_id: str, suite_name: str, result: Dict[str, Any]) -> Dict[str, str]:
+def write_report(
+    run_dir: Path,
+    config: TargetConfig,
+    suite_id: str,
+    suite_name: str,
+    result: Dict[str, Any],
+    *,
+    execution_id: str | None = None,
+    quick_mode: bool = False,
+    build_verification: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Generates reconciled report.md, results.json, execution_manifest.json, and coverage_matrix.json."""
     secrets = _secret_list(config)
     redacted_result = redact_obj(result, extra_secrets=secrets)
+    exec_id = execution_id or uuid.uuid4().hex[:12]
+    b_info = build_verification or {
+        "verified": False,
+        "verified_commit_sha": None,
+        "app_build_id": None,
+        "dashboard_reported_sha": config.commit_sha or "",
+        "source": "unverified_dashboard_input",
+        "note": "Build verifier was not executed for this run.",
+    }
+    screenshots = _collect_screenshots(run_dir)
+    checks = _extract_canonical_checks(redacted_result)
+    rec_vals = [float(c["recovery_s"]) for c in checks if isinstance(c.get("recovery_s"), (int, float))]
+    avg_rec = round(sum(rec_vals) / len(rec_vals), 2) if rec_vals else None
+    max_rec = round(max(rec_vals), 2) if rec_vals else None
+
+    gate = evaluate_release_gate(
+        checks,
+        quick_mode=quick_mode,
+        build_info=b_info,
+        sfu_metrics=redacted_result.get("sfu_metrics"),
+        screenshots=screenshots,
+        reconciliation_ok=True,
+    )
+    coverage = _build_coverage_matrix(checks)
+
+    record = {
+        "execution_id": exec_id,
+        "suite_id": suite_id,
+        "suite_name": suite_name,
+        "execution_mode": gate["execution_mode"],
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "env": config.env,
+        "frontend_url": config.frontend_url,
+        "api_url": config.api_url,
+        "room_id": redacted_result.get("room_id", config.room),
+        "executed_by": config.executed_by,
+        "shaping_mode": redacted_result.get("shaping_mode", "unknown"),
+        "build_verification": redact_obj(b_info, extra_secrets=secrets),
+        "sfu_metrics": redacted_result.get("sfu_metrics") or {"status": "not_queried"},
+        "counts": gate["counts"],
+        "status": gate["suite_status"],
+        "release_readiness": gate["release_readiness"],
+        "blocking_reasons": gate["blocking_reasons"],
+        "avg_recovery_s": avg_rec,
+        "max_recovery_s": max_rec,
+        "checks": checks,
+        "screenshots": screenshots,
+        "summary": redacted_result.get("summary", ""),
+        "raw_result": redacted_result,
+    }
+
+    md_raw = _build_markdown(record)
+    md_clean = redact_text(md_raw, extra_secrets=secrets)
+    reconciliation_ok = _reconcile_md_and_counts(md_clean, record["counts"])
+    if not reconciliation_ok:
+        record["release_readiness"] = "NOT READY"
+        record["blocking_reasons"].append("Report Markdown/JSON count reconciliation failed.")
 
     json_path = run_dir / "results.json"
-    json_path.write_text(json.dumps(redacted_result, indent=2), encoding="utf-8")
-
-    if suite_id == "hf001_two_party_audio" and "matrix" in redacted_result:
-        md_raw = build_hf001_markdown(config, redacted_result)
-    elif suite_id == "anp_network_profiles" and "bot_results" in redacted_result:
-        md_raw = build_anp_markdown(config, redacted_result)
-    elif suite_id == "hf002_video_recovery" and "rows" in redacted_result:
-        md_raw = build_hf002_markdown(config, redacted_result)
-    elif suite_id == "soak_test" and "samples" in redacted_result:
-        md_raw = build_soak_markdown(config, redacted_result)
-    else:
-        md_raw = build_generic_markdown(config, suite_name, redacted_result)
-
-    md_clean = redact_text(md_raw, extra_secrets=secrets)
     md_path = run_dir / "report.md"
-    md_path.write_text(md_clean, encoding="utf-8")
+    manifest_path = run_dir / "execution_manifest.json"
+    coverage_path = run_dir / "coverage_matrix.json"
 
-    return {"json_path": str(json_path), "markdown_path": str(md_path), "run_dir": str(run_dir)}
+    results_payload = {
+        **redacted_result,
+        "execution_id": exec_id,
+        "execution_mode": record["execution_mode"],
+        "status": record["status"],
+        "release_readiness": record["release_readiness"],
+        "blocking_reasons": record["blocking_reasons"],
+        "counts": record["counts"],
+        "avg_recovery_s": avg_rec,
+        "max_recovery_s": max_rec,
+        "build_verification": record["build_verification"],
+        "checks": checks,
+        "screenshots": screenshots,
+        "reconciliation_ok": reconciliation_ok,
+    }
+    json_path.write_text(json.dumps(redact_obj(results_payload, extra_secrets=secrets), indent=2), encoding="utf-8")
+    md_path.write_text(md_clean, encoding="utf-8")
+    coverage_path.write_text(json.dumps(coverage, indent=2), encoding="utf-8")
+
+    manifest = {
+        "execution_id": exec_id,
+        "suite_id": suite_id,
+        "suite_name": suite_name,
+        "execution_mode": record["execution_mode"],
+        "timestamp": record["timestamp"],
+        "env": config.env,
+        "room_id": record["room_id"],
+        "build_verification": record["build_verification"],
+        "status": record["status"],
+        "release_readiness": record["release_readiness"],
+        "counts": record["counts"],
+        "avg_recovery_s": avg_rec,
+        "max_recovery_s": max_rec,
+        "reconciliation_ok": reconciliation_ok,
+        "files": [
+            "report.md",
+            "results.json",
+            "execution_manifest.json",
+            "coverage_matrix.json",
+            *screenshots,
+        ],
+    }
+    manifest_path.write_text(json.dumps(redact_obj(manifest, extra_secrets=secrets), indent=2), encoding="utf-8")
+
+    return {
+        "execution_id": exec_id,
+        "json_path": str(json_path),
+        "markdown_path": str(md_path),
+        "manifest_path": str(manifest_path),
+        "coverage_path": str(coverage_path),
+        "run_dir": str(run_dir),
+        "status": record["status"],
+        "release_readiness": record["release_readiness"],
+        "counts": record["counts"],
+        "avg_recovery_s": avg_rec,
+        "max_recovery_s": max_rec,
+        "reconciliation_ok": reconciliation_ok,
+        "build_verification": record["build_verification"],
+    }

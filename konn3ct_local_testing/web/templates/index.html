@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Konn3ct QA &amp; Developer Testing Portal</title>
+  <title>Konn3ct RTC QA Bot Tester</title>
   <style>
     :root {
       --bg: #0b1120;
@@ -15,202 +15,70 @@
       --accent: #3b82f6;
       --accent-hover: #2563eb;
       --green: #10b981;
+      --amber: #f59e0b;
       --red: #ef4444;
     }
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.45;
-    }
-    header {
-      padding: 16px 24px;
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-    h1 { margin: 0; font-size: 1.15rem; font-weight: 700; }
-    .subtitle { color: var(--muted); font-size: 0.82rem; }
-    .container {
-      max-width: 1360px;
-      margin: 20px auto;
-      padding: 0 20px;
-      display: grid;
-      grid-template-columns: 420px 1fr;
-      gap: 20px;
-    }
-    @media (max-width: 1020px) { .container { grid-template-columns: 1fr; } }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 16px;
-      margin-bottom: 16px;
-    }
-    .card h2 { margin: 0 0 12px; font-size: 0.98rem; color: #f8fafc; }
-    label { display: block; font-size: 0.78rem; color: var(--muted); margin: 8px 0 4px; }
-    input, select {
-      width: 100%;
-      padding: 8px 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-      font-size: 0.86rem;
-    }
-    .row { display: flex; gap: 10px; align-items: center; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.45; }
+    header { padding: 14px 22px; border-bottom: 1px solid var(--border); background: var(--panel); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    h1 { margin: 0; font-size: 1.12rem; font-weight: 700; }
+    .subtitle { color: var(--muted); font-size: 0.78rem; }
+    .container { max-width: 1420px; margin: 16px auto; padding: 0 16px; display: grid; grid-template-columns: 420px 1fr; gap: 16px; }
+    @media (max-width: 1040px) { .container { grid-template-columns: 1fr; } }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+    .card h2 { margin: 0 0 10px; font-size: 0.94rem; color: #f8fafc; }
+    label { display: block; font-size: 0.76rem; color: var(--muted); margin: 7px 0 3px; }
+    input, select, textarea { width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 0.84rem; }
+    .row { display: flex; gap: 8px; align-items: center; }
     .row > * { flex: 1; }
-    button {
-      padding: 8px 14px;
-      border-radius: 6px;
-      border: none;
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 0.84rem;
-      background: var(--accent);
-      color: #fff;
-    }
+    button { padding: 7px 12px; border-radius: 6px; border: none; cursor: pointer; font-weight: 600; font-size: 0.82rem; background: var(--accent); color: #fff; }
     button:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
     button.secondary { background: var(--panel-alt); border: 1px solid var(--border); color: var(--text); }
     button.danger { background: var(--red); }
-    .badge {
-      display: inline-block;
-      padding: 2px 8px;
-      border-radius: 999px;
-      font-size: 0.74rem;
-      font-weight: 600;
-      background: var(--panel-alt);
-      color: var(--muted);
-    }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600; background: var(--panel-alt); color: var(--muted); }
     .badge.ok { background: rgba(16, 185, 129, 0.16); color: var(--green); }
+    .badge.warn { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
     .badge.fail { background: rgba(239, 68, 68, 0.16); color: var(--red); }
     .badge.running { background: rgba(59, 130, 246, 0.18); color: #60a5fa; }
-    .scenario-item {
-      border: 1px solid var(--border);
-      background: var(--panel-alt);
-      border-radius: 8px;
-      padding: 12px;
-      margin-bottom: 10px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-    }
-    .scenario-item p { margin: 4px 0 0; font-size: 0.8rem; color: var(--muted); }
-    pre.logbox {
-      background: #060913;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px;
-      height: 260px;
-      overflow-y: auto;
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 0.78rem;
-      white-space: pre-wrap;
-      color: #cbd5e1;
-      margin: 0;
-    }
-    .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 0.84rem; }
+    .scenario-item { border: 1px solid var(--border); background: var(--panel-alt); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .scenario-item p { margin: 3px 0 0; font-size: 0.76rem; color: var(--muted); }
+    pre.logbox { background: #060913; border: 1px solid var(--border); border-radius: 8px; padding: 10px; height: 260px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.76rem; white-space: pre-wrap; color: #cbd5e1; margin: 0; }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 0.82rem; }
     .checkbox-row input { width: auto; }
-    .bot-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
-    .bot-chip { display: flex; align-items: center; gap: 4px; font-size: 0.76rem; background: var(--bg); padding: 4px 6px; border-radius: 5px; border: 1px solid var(--border); }
-    .bot-chip input { width: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
-    th, td { text-align: left; padding: 6px; border-bottom: 1px solid var(--border); }
+    .chip-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 6px; }
+    .chip { display: flex; align-items: center; gap: 4px; font-size: 0.72rem; background: var(--bg); padding: 4px 6px; border-radius: 5px; border: 1px solid var(--border); }
+    .chip input { width: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+    th, td { text-align: left; padding: 5px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
     th { color: var(--muted); font-weight: 600; }
-    td input { padding: 4px 6px; font-size: 0.78rem; }
+    td input { padding: 4px 5px; font-size: 0.76rem; }
     a { color: #60a5fa; text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .running-banner {
-      display: none;
-      position: sticky;
-      top: 0;
-      z-index: 50;
-      background: #172554;
-      border-bottom: 1px solid #3b82f6;
-      padding: 10px 24px;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-    .pulse-dot {
-      display: inline-block;
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: #3b82f6;
-      margin-right: 8px;
-      animation: pulse 1.2s infinite ease-in-out;
-    }
-    @keyframes pulse {
-      0%, 100% { transform: scale(1); opacity: 1; }
-      50% { transform: scale(1.35); opacity: 0.45; }
-    }
-    .console-active {
-      border-color: #3b82f6 !important;
-      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.28);
-    }
-    .toast {
-      position: fixed;
-      bottom: 22px;
-      right: 22px;
-      z-index: 100;
-      background: #1e293b;
-      border: 1px solid #3b82f6;
-      color: #f8fafc;
-      padding: 12px 16px;
-      border-radius: 8px;
-      font-size: 0.86rem;
-      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
-      display: none;
-    }
-    .preview-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-      gap: 12px;
-    }
-    .preview-tile {
-      background: #060913;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px;
-    }
-    .preview-tile-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      margin-bottom: 6px;
-      font-size: 0.78rem;
-    }
-    .preview-tile img {
-      display: block;
-      width: 100%;
-      aspect-ratio: 16 / 10;
-      object-fit: cover;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: #0b1120;
-    }
+    .running-banner { display: none; position: sticky; top: 0; z-index: 50; background: #172554; border-bottom: 1px solid #3b82f6; padding: 9px 22px; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .pulse-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #3b82f6; margin-right: 7px; animation: pulse 1.2s infinite ease-in-out; }
+    @keyframes pulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.35); opacity: 0.45; } }
+    .console-active { border-color: #3b82f6 !important; box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.28); }
+    .toast { position: fixed; bottom: 20px; right: 20px; z-index: 100; background: #1e293b; border: 1px solid #3b82f6; color: #f8fafc; padding: 10px 14px; border-radius: 8px; font-size: 0.84rem; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5); display: none; }
+    .preview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
+    .preview-tile { background: #060913; border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
+    .preview-tile-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 5px; font-size: 0.76rem; }
+    .preview-tile img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; border-radius: 5px; border: 1px solid var(--border); }
+    .kpi-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-bottom: 8px; }
+    .kpi { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; text-align: center; }
+    .kpi .val { font-size: 1.05rem; font-weight: 700; }
+    .kpi .lbl { font-size: 0.68rem; color: var(--muted); }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>Konn3ct QA &amp; Developer Testing Portal</h1>
-      <div class="subtitle">WebRTC Diagnostics · ANP-01..06 &amp; BOT-01..12 · HF001 &amp; HF002.4 Video Recovery · Load Bots</div>
+      <h1>Konn3ct RTC QA Bot Tester</h1>
+      <div class="subtitle">RTC-001..100 Coverage · Pixel/FFT Anti-FP Verification · Asymmetric NetEm · Multi-Party · Journeys · Release Gates</div>
     </div>
-    <div style="display:flex;align-items:center;gap:10px;">
-      <span class="badge {{ 'ok' if netem_available else '' }}">
-        {{ 'NetEm: Linux UDP tc active' if netem_available else 'NetEm: CDP Fallback' }}
-      </span>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span id="buildPill"><span class="badge warn">Build: Checking...</span></span>
+      <span class="badge {{ 'ok' if netem_available else '' }}">{{ 'NetEm: Linux UDP tc active' if netem_available else 'NetEm: CDP Fallback' }}</span>
       <span id="healthStatusPill"><span class="badge">Preflight: Not checked</span></span>
       {% if auth_enabled %}
       <a href="/logout" class="badge" style="color:#fca5a5;">Logout</a>
@@ -222,50 +90,45 @@
     <div style="display:flex;align-items:center;">
       <span class="pulse-dot"></span>
       <strong id="bannerText">Test Running...</strong>
-      <span id="bannerElapsed" class="badge running" style="margin-left:10px;">00:00</span>
+      <span id="bannerElapsed" class="badge running" style="margin-left:8px;">00:00</span>
     </div>
     <div style="display:flex;gap:8px;">
-      <button class="secondary" style="padding:5px 10px;font-size:0.78rem;" onclick="jumpToConsole()">Jump to Console</button>
-      <button class="danger" style="padding:5px 10px;font-size:0.78rem;" onclick="stopActiveRun()">Stop Test</button>
+      <button class="secondary" onclick="jumpToConsole()">Jump to Console</button>
+      <button class="danger" onclick="stopActiveRun()">Stop Test</button>
     </div>
   </div>
   <div id="toast" class="toast"></div>
 
   <div class="container">
+    <!-- Left column: config, selectors & ANP -->
     <div>
       <div class="card">
-        <h2>Editable Target Environment</h2>
+        <h2>Target Environment &amp; Execution Mode</h2>
         <label>Preset</label>
         <select id="envPreset" onchange="applyPreset()">
           <option value="local">Local Dev (localhost:3000 / localhost:3001)</option>
-          <option value="staging">Staging 178281stag (meet.konn3ct.net / meetingapi.konn3ct.net)</option>
+          <option value="staging">Staging (meet.konn3ct.net / meetingapi.konn3ct.net)</option>
           <option value="custom">Custom Target URLs</option>
         </select>
-
         <label>Frontend URL</label>
         <input id="frontendUrl" type="text" placeholder="https://meet.konn3ct.net" />
-
         <label>Signaling / API URL</label>
         <input id="apiUrl" type="text" placeholder="https://meetingapi.konn3ct.net" />
-
         <label>Target Room Slug</label>
         <input id="roomSlug" type="text" placeholder="testingg" />
-        <div class="subtitle" style="margin-top: 4px;">Tip: On Local Dev, any <code>playwright-*</code> slug works automatically; on Staging, use an existing created room slug (e.g. <code>testingg</code>).</div>
-
         <div class="row">
-          <div>
-            <label>Executed By</label>
-            <input id="executedBy" type="text" placeholder="QA Engineer" />
-          </div>
-          <div>
-            <label>Build / Commit SHA</label>
-            <input id="commitSha" type="text" placeholder="a160cc5" />
-          </div>
+          <div><label>Executed By</label><input id="executedBy" type="text" /></div>
+          <div><label>Entered Commit SHA (unverified if API omits)</label><input id="commitSha" type="text" placeholder="a160cc5" /></div>
         </div>
-
         <label>External API Key (optional, masked &amp; gitignored)</label>
         <input id="externalApiKey" type="password" placeholder="Leave blank to keep saved key" />
-        <div id="apiKeyHint" class="subtitle" style="margin-top: 4px;"></div>
+        <div id="apiKeyHint" class="subtitle" style="margin-top:3px;"></div>
+
+        <label style="margin-top:10px;">Execution Mode (Quick Smoke ≠ Full Regression)</label>
+        <select id="execMode">
+          <option value="quick_smoke">Quick Smoke (Fast checks — NOT Full Regression)</option>
+          <option value="full_regression">Full Regression (Complete waits &amp; durations)</option>
+        </select>
 
         <div class="checkbox-row">
           <input id="headedMode" type="checkbox" {{ '' if can_headed else 'disabled' }} />
@@ -280,94 +143,139 @@
           </label>
         </div>
 
-        <div class="row" style="margin-top: 14px;">
+        <div class="row" style="margin-top:12px;">
           <button onclick="saveConfig()">Save Settings</button>
-          <button class="secondary" onclick="runHealthCheck()">Check Health (HTTP 200)</button>
+          <button class="secondary" onclick="runHealthCheck()">Check Health</button>
         </div>
-        <div id="configMsg" class="subtitle" style="margin-top:8px;"></div>
+        <div id="configMsg" class="subtitle" style="margin-top:6px;"></div>
       </div>
 
       <div class="card">
-        <h2>Suite Run Options &amp; BOT Filter</h2>
-        <div class="checkbox-row">
-          <input id="quickMode" type="checkbox" checked />
-          <label for="quickMode" style="margin:0;color:var(--text);">Quick smoke mode (shorter sample waits)</label>
+        <h2>Suite Options &amp; Individual Test Selectors</h2>
+        <div class="row">
+          <div><label>Participants (Multi-Party)</label><select id="participantCount"><option value="2">2</option><option value="3" selected>3</option><option value="5">5</option><option value="10">10</option></select></div>
+          <div><label>Repetitions (1–5)</label><input id="repetitions" type="number" min="1" max="5" value="1" /></div>
+        </div>
+        <div class="row">
+          <div><label>Outage Durations (s, csv)</label><input id="outageDurations" type="text" value="5,10,15,20" /></div>
+          <div><label>Impairment Direction</label><select id="impairmentDir"><option value="both">Both</option><option value="uplink">Uplink Only</option><option value="downlink">Downlink Only</option><option value="asymmetric">Asymmetric</option></select></div>
+        </div>
+        <div class="row">
+          <div><label>Soak Minutes (BOT-12)</label><input id="soakMinutes" type="number" min="1" max="240" value="30" /></div>
+          <div><label>Periodic Drop (s, 0=off)</label><input id="periodicDropS" type="number" min="0" max="60" value="0" /></div>
+          <div><label>Load Bots</label><input id="botCount" type="number" min="1" max="50" value="5" /></div>
         </div>
 
-        <label style="margin-top:10px;">ANP BOT Filter (for BOT-01..08 Suite)</label>
-        <div style="display:flex;gap:6px;margin-bottom:6px;">
-          <button class="secondary" style="padding:4px 8px;font-size:0.74rem;" onclick="selectBots('all')">All (01-08)</button>
-          <button class="secondary" style="padding:4px 8px;font-size:0.74rem;" onclick="selectBots('p0')">P0 Only (04,05,06)</button>
-          <button class="secondary" style="padding:4px 8px;font-size:0.74rem;" onclick="selectBots('bot05')">BOT-05 Only</button>
-        </div>
-        <div class="bot-grid" id="botGrid"></div>
+        <label style="margin-top:10px;">HF002.5 Escaped Defects Filter</label>
+        <div class="chip-grid" id="eTestGrid"></div>
 
-        <div class="row" style="margin-top:10px;">
-          <div>
-            <label>Soak Minutes (BOT-12)</label>
-            <input id="soakMinutes" type="number" min="1" max="240" value="15" />
-          </div>
-          <div>
-            <label>Load Bots Count</label>
-            <input id="botCount" type="number" min="1" max="50" value="5" />
-          </div>
-          <div>
-            <label>Bot Duration (s)</label>
-            <input id="botDuration" type="number" min="10" max="600" value="30" />
-          </div>
-        </div>
+        <label style="margin-top:10px;">ANP BOT Filter (BOT-01..08)</label>
+        <div class="chip-grid" id="botGrid"></div>
+
+        <label style="margin-top:10px;">Customer Journeys (J1–J5)</label>
+        <div class="chip-grid" id="journeyGrid" style="grid-template-columns:repeat(5,1fr);"></div>
+
+        <label style="margin-top:10px;">Advanced NetEm Tests</label>
+        <div class="chip-grid" id="advNetGrid" style="grid-template-columns:repeat(3,1fr);"></div>
       </div>
 
       <div class="card">
-        <div class="row" style="margin-bottom:8px;">
+        <div class="row" style="margin-bottom:6px;">
           <h2 style="margin:0;">Editable ANP-01..06 Profiles</h2>
-          <div style="text-align:right;"><button class="secondary" style="padding:4px 8px;font-size:0.75rem;" onclick="resetAnp()">Reset Defaults</button></div>
+          <div style="text-align:right;"><button class="secondary" onclick="resetAnp()">Reset Defaults</button></div>
         </div>
         <table>
-          <thead><tr><th>ID</th><th>Down kbps</th><th>Up kbps</th><th>RTT ms</th><th>Loss %</th></tr></thead>
+          <thead><tr><th>ID</th><th>Down</th><th>Up</th><th>RTT</th><th>Loss%</th></tr></thead>
           <tbody id="anpTableBody"></tbody>
         </table>
       </div>
     </div>
 
+    <!-- Right column: suites, preview, gate, console, reports, history, human packs -->
     <div>
       <div class="card">
-        <h2>Test Suites</h2>
+        <h2>Test Suites (14 Suites · RTC-001..100)</h2>
         <div id="scenariosList">Loading scenarios...</div>
       </div>
 
       <div class="card" id="liveBrowserCard" style="display:none;">
-        <div class="row" style="margin-bottom:10px;">
+        <div class="row" style="margin-bottom:8px;">
           <h2 style="margin:0;">Live Browser Windows</h2>
-          <div style="text-align:right;">
-            <span id="liveBrowserBadge" class="badge running">LIVE</span>
-          </div>
+          <div style="text-align:right;"><span id="liveBrowserBadge" class="badge running">LIVE</span></div>
         </div>
-        <div id="liveBrowserGrid" class="preview-grid">
-          <div class="subtitle">Waiting for bot browser windows...</div>
-        </div>
+        <div id="liveBrowserGrid" class="preview-grid"><div class="subtitle">Waiting for bot browser windows...</div></div>
       </div>
 
       <div class="card" id="consoleCard">
-        <div class="row" style="margin-bottom:10px;">
-          <h2 style="margin:0;">Live Execution Console</h2>
+        <div class="row" style="margin-bottom:8px;">
+          <h2 style="margin:0;">Live Execution Console &amp; Release Gate</h2>
           <div style="text-align:right;">
             <span id="activeRunBadge" class="badge">Idle</span>
-            <button id="stopBtn" class="danger" style="display:none;margin-left:8px;" onclick="stopActiveRun()">Stop</button>
+            <button id="stopBtn" class="danger" style="display:none;margin-left:6px;" onclick="stopActiveRun()">Stop</button>
           </div>
+        </div>
+        <div class="kpi-row" id="gateKpis">
+          <div class="kpi"><div class="val" id="kPass">0</div><div class="lbl">PASS</div></div>
+          <div class="kpi"><div class="val" id="kFail">0</div><div class="lbl">FAIL</div></div>
+          <div class="kpi"><div class="val" id="kBlocked">0</div><div class="lbl">BLOCKED</div></div>
+          <div class="kpi"><div class="val" id="kPending">0</div><div class="lbl">PENDING HUMAN</div></div>
+          <div class="kpi"><div class="val" id="kRec">—</div><div class="lbl">AVG REC (s)</div></div>
+          <div class="kpi"><div class="val" id="kGate" style="font-size:0.78rem;">—</div><div class="lbl">GATE</div></div>
         </div>
         <pre id="liveLogs" class="logbox">Select a suite above and click Run.</pre>
       </div>
 
       <div class="card">
-        <div class="row" style="margin-bottom:8px;">
-          <h2 style="margin:0;">Generated Reports (KV12-11 Redacted)</h2>
+        <div class="row" style="margin-bottom:6px;">
+          <h2 style="margin:0;">Generated Reports (Reconciled 4-File Bundle)</h2>
           <div style="text-align:right;"><button class="secondary" onclick="loadReports()">Refresh</button></div>
         </div>
         <table>
-          <thead><tr><th>Folder</th><th>Status</th><th>Files</th></tr></thead>
+          <thead><tr><th>Folder</th><th>Mode</th><th>Status</th><th>Files</th></tr></thead>
           <tbody id="reportsBody"></tbody>
         </table>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:6px;">
+          <h2 style="margin:0;">Persistent Run History &amp; Build Comparison</h2>
+          <div style="text-align:right;"><button class="secondary" onclick="loadHistory()">Refresh</button></div>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="cmpA"><option value="">Baseline run...</option></select>
+          <select id="cmpB"><option value="">Candidate run...</option></select>
+          <button class="secondary" style="flex:0 0 auto;" onclick="compareHistory()">Compare</button>
+        </div>
+        <div id="cmpOut" class="subtitle" style="margin-bottom:8px;"></div>
+        <table>
+          <thead><tr><th>Run</th><th>Suite</th><th>Mode</th><th>Build SHA</th><th>Status</th><th>Counts</th></tr></thead>
+          <tbody id="historyBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:6px;">
+          <h2 style="margin:0;">Physical-Device Test Packs (Manual QA Evidence)</h2>
+          <div style="text-align:right;"><button class="secondary" onclick="loadHumanPacks()">Refresh</button></div>
+        </div>
+        <table>
+          <thead><tr><th>Platform</th><th>RTC Coverage</th><th>Status</th><th>Submissions</th></tr></thead>
+          <tbody id="humanBody"></tbody>
+        </table>
+        <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+          <div class="row">
+            <select id="hePack"><option value="android_chrome">Android Chrome</option><option value="ios_safari">iOS Safari</option><option value="native_android">Native Android</option><option value="native_ios">Native iOS</option><option value="ipados">iPadOS</option><option value="desktop_browsers">Desktop Browsers</option></select>
+            <input id="heTester" placeholder="Tester name" />
+            <input id="heDevice" placeholder="Device model" />
+            <select id="heVerdict"><option value="PASS">PASS</option><option value="FAIL">FAIL</option><option value="BLOCKED">BLOCKED</option></select>
+          </div>
+          <div class="row" style="margin-top:6px;">
+            <input id="heCarrier" placeholder="Network / Carrier (e.g. MTN 4G)" />
+            <input id="heUrl" placeholder="Evidence URL / ticket ref" />
+            <input id="heNotes" placeholder="Notes" />
+            <button style="flex:0 0 auto;" onclick="submitHumanEvidence()">Submit Evidence</button>
+          </div>
+        </div>
       </div>
 
       <div class="card" id="previewCard" style="display:none;">
@@ -379,7 +287,6 @@
 
   <script>
     const PRESETS = {{ presets | tojson }};
-    const IS_HEADLESS_SERVER = {{ is_headless_server | tojson }};
     const CAN_HEADED = {{ can_headed | tojson }};
     let currentAnp = {{ default_anp | tojson }};
     let activeRunId = null;
@@ -388,89 +295,59 @@
     let elapsedTimer = null;
     let runStartedMs = 0;
 
-    function showToast(msg, durationMs = 4500) {
+    function showToast(msg, ms = 4500) {
       const t = document.getElementById('toast');
       t.textContent = msg;
       t.style.display = 'block';
-      clearTimeout(t._hideTimer);
-      t._hideTimer = setTimeout(() => { t.style.display = 'none'; }, durationMs);
+      clearTimeout(t._t);
+      t._t = setTimeout(() => { t.style.display = 'none'; }, ms);
     }
-
     function jumpToConsole() {
-      const card = document.getElementById('consoleCard');
-      if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const c = document.getElementById('consoleCard');
+      if (c) c.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
-
-    function updateElapsed() {
-      if (!runStartedMs) return;
-      const secs = Math.max(0, Math.floor((Date.now() - runStartedMs) / 1000));
-      const mm = String(Math.floor(secs / 60)).padStart(2, '0');
-      const ss = String(secs % 60).padStart(2, '0');
-      document.getElementById('bannerElapsed').textContent = `${mm}:${ss}`;
+    function badgeClassFor(status) {
+      const s = String(status || '').toUpperCase();
+      if (s.includes('FAIL') || s === 'FAILED') return 'fail';
+      if (s.includes('QUICK_SMOKE') || s.includes('PENDING') || s.includes('BLOCKED') || s.includes('WARN')) return 'warn';
+      if (s === 'RUNNING') return 'running';
+      if (s.includes('PASS') || s === 'PASSED') return 'ok';
+      return '';
     }
-
-    function setButtonsBusy(activeSuiteId) {
-      document.querySelectorAll('.run-suite-btn').forEach(btn => {
-        const sid = btn.getAttribute('data-suite');
-        if (activeSuiteId) {
-          btn.disabled = true;
-          btn.textContent = sid === activeSuiteId ? 'Running...' : 'Busy';
-        } else {
-          btn.disabled = false;
-          btn.textContent = 'Run';
-        }
-      });
-    }
-
-    function initBotGrid() {
-      const grid = document.getElementById('botGrid');
-      grid.innerHTML = '';
-      for (let i = 1; i <= 8; i++) {
-        const id = `BOT-0${i}`;
-        const lbl = document.createElement('label');
-        lbl.className = 'bot-chip';
-        lbl.innerHTML = `<input type="checkbox" class="bot-check" value="${id}" checked /> <span>${id}</span>`;
-        grid.appendChild(lbl);
+    function initChipGrid(id, cls, items) {
+      const g = document.getElementById(id);
+      g.innerHTML = '';
+      for (const it of items) {
+        const l = document.createElement('label');
+        l.className = 'chip';
+        l.innerHTML = `<input type="checkbox" class="${cls}" value="${it}" checked /><span>${it}</span>`;
+        g.appendChild(l);
       }
     }
-
-    function selectBots(mode) {
-      document.querySelectorAll('.bot-check').forEach(cb => {
-        if (mode === 'all') cb.checked = true;
-        else if (mode === 'p0') cb.checked = ['BOT-04', 'BOT-05', 'BOT-06'].includes(cb.value);
-        else if (mode === 'bot05') cb.checked = cb.value === 'BOT-05';
-      });
-    }
-
     function renderAnpTable(profiles) {
       currentAnp = profiles || currentAnp;
-      const tbody = document.getElementById('anpTableBody');
-      tbody.innerHTML = '';
-      for (const key of ['ANP-01', 'ANP-02', 'ANP-03', 'ANP-04', 'ANP-05', 'ANP-06']) {
-        const p = currentAnp[key] || {};
+      const tb = document.getElementById('anpTableBody');
+      tb.innerHTML = '';
+      for (const k of ['ANP-01','ANP-02','ANP-03','ANP-04','ANP-05','ANP-06']) {
+        const p = currentAnp[k] || {};
         const tr = document.createElement('tr');
-        tr.innerHTML = `
-          <td><strong>${key}</strong><div class="subtitle">${p.name || ''}</div></td>
-          <td><input type="number" data-anp="${key}" data-field="down_kbps" value="${p.down_kbps ?? 1000}" /></td>
-          <td><input type="number" data-anp="${key}" data-field="up_kbps" value="${p.up_kbps ?? 500}" /></td>
-          <td><input type="number" data-anp="${key}" data-field="rtt_ms" value="${p.rtt_ms ?? 50}" /></td>
-          <td><input type="number" step="0.1" data-anp="${key}" data-field="loss_pct" value="${p.loss_pct ?? 0}" /></td>
-        `;
-        tbody.appendChild(tr);
+        tr.innerHTML = `<td><strong>${k}</strong><div class="subtitle">${p.name || ''}</div></td>` +
+          `<td><input type="number" data-anp="${k}" data-field="down_kbps" value="${p.down_kbps ?? 1000}" /></td>` +
+          `<td><input type="number" data-anp="${k}" data-field="up_kbps" value="${p.up_kbps ?? 500}" /></td>` +
+          `<td><input type="number" data-anp="${k}" data-field="rtt_ms" value="${p.rtt_ms ?? 50}" /></td>` +
+          `<td><input type="number" step="0.1" data-anp="${k}" data-field="loss_pct" value="${p.loss_pct ?? 0}" /></td>`;
+        tb.appendChild(tr);
       }
     }
-
     function collectAnpFromTable() {
-      const updated = JSON.parse(JSON.stringify(currentAnp));
+      const upd = JSON.parse(JSON.stringify(currentAnp));
       document.querySelectorAll('[data-anp]').forEach(inp => {
-        const k = inp.getAttribute('data-anp');
-        const f = inp.getAttribute('data-field');
-        updated[k] = updated[k] || {};
-        updated[k][f] = parseFloat(inp.value || '0');
+        const k = inp.getAttribute('data-anp'), f = inp.getAttribute('data-field');
+        upd[k] = upd[k] || {};
+        upd[k][f] = parseFloat(inp.value || '0');
       });
-      return updated;
+      return upd;
     }
-
     function applyPreset() {
       const env = document.getElementById('envPreset').value;
       if (PRESETS[env] && env !== 'custom') {
@@ -478,9 +355,8 @@
         document.getElementById('apiUrl').value = PRESETS[env].api_url;
       }
     }
-
     function currentConfigPayload() {
-      const payload = {
+      const p = {
         env: document.getElementById('envPreset').value,
         frontend_url: document.getElementById('frontendUrl').value.trim(),
         api_url: document.getElementById('apiUrl').value.trim(),
@@ -488,279 +364,252 @@
         executed_by: document.getElementById('executedBy').value.trim(),
         commit_sha: document.getElementById('commitSha').value.trim(),
         headed: document.getElementById('headedMode').checked,
-        anp_profiles: collectAnpFromTable()
+        anp_profiles: collectAnpFromTable(),
       };
-      const keyVal = document.getElementById('externalApiKey').value.trim();
-      if (keyVal) payload.external_api_key = keyVal;
-      return payload;
+      const k = document.getElementById('externalApiKey').value.trim();
+      if (k) p.external_api_key = k;
+      return p;
     }
-
+    async function loadBuildInfo() {
+      try {
+        const r = await fetch('/api/build-info');
+        const b = await r.json();
+        const el = document.getElementById('buildPill');
+        el.innerHTML = b.verified
+          ? `<span class="badge ok" title="${b.note}">Build: ${b.verified_commit_sha} (Verified)</span>`
+          : `<span class="badge warn" title="${b.note}">Build: Unverified</span>`;
+      } catch (_) {}
+    }
     async function loadConfig() {
       const res = await fetch('/api/config');
-      const data = await res.json();
-      const c = data.config;
-      document.getElementById('envPreset').value = c.env || 'local';
+      const c = (await res.json()).config;
+      document.getElementById('envPreset').value = c.env || 'staging';
       document.getElementById('frontendUrl').value = c.frontend_url || '';
       document.getElementById('apiUrl').value = c.api_url || '';
       document.getElementById('roomSlug').value = c.room || '';
       document.getElementById('executedBy').value = c.executed_by || '';
       document.getElementById('commitSha').value = c.commit_sha || '';
       document.getElementById('headedMode').checked = CAN_HEADED ? !!c.headed : false;
-      document.getElementById('apiKeyHint').textContent = c.has_external_api_key
-        ? `Saved key: ${c.external_api_key_masked}`
-        : 'No external API key saved yet.';
+      document.getElementById('apiKeyHint').textContent = c.has_external_api_key ? `Saved key: ${c.external_api_key_masked}` : 'No external API key saved yet.';
       renderAnpTable(c.anp_profiles);
     }
-
     async function saveConfig() {
-      const res = await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(currentConfigPayload())
-      });
+      const res = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(currentConfigPayload()) });
       const data = await res.json();
-      const el = document.getElementById('configMsg');
-      if (data.ok) {
-        el.textContent = 'Settings & ANP profiles saved.';
-        document.getElementById('externalApiKey').value = '';
-        await loadConfig();
-      } else {
-        el.textContent = 'Error: ' + data.error;
-      }
+      document.getElementById('configMsg').textContent = data.ok ? 'Settings saved.' : ('Error: ' + data.error);
+      if (data.ok) { document.getElementById('externalApiKey').value = ''; await loadConfig(); await loadBuildInfo(); }
     }
-
     async function resetAnp() {
-      const res = await fetch('/api/anp/reset', { method: 'POST' });
-      const data = await res.json();
-      if (data.ok) {
-        renderAnpTable(data.config.anp_profiles);
-        document.getElementById('configMsg').textContent = 'ANP-01..06 reset to defaults.';
-      }
+      const d = await (await fetch('/api/anp/reset', { method: 'POST' })).json();
+      if (d.ok) { renderAnpTable(d.config.anp_profiles); document.getElementById('configMsg').textContent = 'ANP profiles reset.'; }
     }
-
     async function runHealthCheck() {
       const pill = document.getElementById('healthStatusPill');
       pill.innerHTML = '<span class="badge running">Checking...</span>';
-      const res = await fetch('/api/health', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(currentConfigPayload())
-      });
-      const data = await res.json();
-      if (data.ok) {
-        pill.innerHTML = `<span class="badge ok">HTTP 200 OK (FE=${data.frontend_status}, API=${data.api_status})</span>`;
-      } else {
-        const msg = (data.errors || ['Unreachable']).join(' | ');
-        pill.innerHTML = `<span class="badge fail" title="${msg}">Health Check Failed</span>`;
-        document.getElementById('configMsg').textContent = msg;
-      }
+      const d = await (await fetch('/api/health', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(currentConfigPayload()) })).json();
+      pill.innerHTML = d.ok ? `<span class="badge ok">HTTP 200 (FE=${d.frontend_status}, API=${d.api_status})</span>` : `<span class="badge fail">Health Failed</span>`;
     }
-
     async function loadScenarios() {
-      const res = await fetch('/api/scenarios');
-      const data = await res.json();
-      const container = document.getElementById('scenariosList');
-      container.innerHTML = '';
+      const data = await (await fetch('/api/scenarios')).json();
+      const c = document.getElementById('scenariosList');
+      c.innerHTML = '';
       for (const s of data.scenarios) {
         const div = document.createElement('div');
         div.className = 'scenario-item';
-        div.innerHTML = `
-          <div>
-            <strong>${s.name}</strong> <span class="badge">${s.category}</span>
-            <p>${s.description}</p>
-          </div>
-          <button class="run-suite-btn" data-suite="${s.id}" onclick="startScenario('${s.id}')">Run</button>
-        `;
-        container.appendChild(div);
+        div.innerHTML = `<div><strong>${s.name}</strong> <span class="badge">${s.category}</span><p>${s.description}</p></div><button class="run-suite-btn" data-suite="${s.id}" onclick="startScenario('${s.id}')">Run</button>`;
+        c.appendChild(div);
       }
     }
-
+    function selectedVals(cls) {
+      return Array.from(document.querySelectorAll('.' + cls + ':checked')).map(cb => cb.value);
+    }
     async function startScenario(suiteId) {
-      const selectedBots = Array.from(document.querySelectorAll('.bot-check:checked')).map(cb => cb.value);
+      const isQuick = document.getElementById('execMode').value === 'quick_smoke';
       const options = {
-        quick_mode: document.getElementById('quickMode').checked,
-        selected_bots: selectedBots,
-        soak_minutes: parseFloat(document.getElementById('soakMinutes').value || '15'),
+        quick_mode: isQuick,
+        selected_bots: selectedVals('bot-check'),
+        participant_count: parseInt(document.getElementById('participantCount').value || '3', 10),
+        repetitions: parseInt(document.getElementById('repetitions').value || '1', 10),
+        outage_durations: document.getElementById('outageDurations').value.trim(),
+        impairment_direction: document.getElementById('impairmentDir').value,
+        soak_minutes: parseFloat(document.getElementById('soakMinutes').value || '30'),
+        periodic_drop_s: parseInt(document.getElementById('periodicDropS').value || '0', 10),
         bots: parseInt(document.getElementById('botCount').value || '5', 10),
-        duration_s: parseInt(document.getElementById('botDuration').value || '30', 10)
       };
-      const res = await fetch('/api/runs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ suite_id: suiteId, config: currentConfigPayload(), options })
-      });
-      const data = await res.json();
-      if (!data.ok) {
-        showToast(data.error || 'Failed to start run');
-        return;
-      }
+      if (suiteId === 'hf0025_escaped_defects') options.selected_tests = selectedVals('etest-check');
+      else if (suiteId === 'customer_journeys') options.selected_tests = selectedVals('jrn-check');
+      else if (suiteId === 'advanced_netem_recovery') options.selected_tests = selectedVals('advnet-check');
+
+      const data = await (await fetch('/api/runs', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suite_id: suiteId, config: currentConfigPayload(), options }),
+      })).json();
+      if (!data.ok) { showToast(data.error || 'Failed to start'); return; }
       activeRunId = data.run.run_id;
       runStartedMs = Date.now();
       document.getElementById('stopBtn').style.display = 'inline-block';
       document.getElementById('runningBanner').style.display = 'flex';
-      document.getElementById('bannerText').textContent = `Running: ${data.run.suite_name} (room: ${data.run.room})`;
+      document.getElementById('bannerText').textContent = `Running: ${data.run.suite_name} [${data.run.execution_mode.toUpperCase()}]`;
       document.getElementById('consoleCard').classList.add('console-active');
-      document.getElementById('liveLogs').textContent = (data.run.logs || []).join('\n') || 'Starting run...';
-      setButtonsBusy(suiteId);
-      updateElapsed();
+      document.querySelectorAll('.run-suite-btn').forEach(b => { b.disabled = true; b.textContent = b.getAttribute('data-suite') === suiteId ? 'Running...' : 'Busy'; });
       if (elapsedTimer) clearInterval(elapsedTimer);
-      elapsedTimer = setInterval(updateElapsed, 1000);
-
-      showToast(`Started ${suiteId} — scrolling to Live Execution Console`);
-      if (data.run.headed) {
-        startFramePolling(activeRunId);
-      } else {
-        stopFramePolling(true);
-      }
+      elapsedTimer = setInterval(() => {
+        const s = Math.max(0, Math.floor((Date.now() - runStartedMs) / 1000));
+        document.getElementById('bannerElapsed').textContent = `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
+      }, 1000);
+      if (data.run.headed) startFramePolling(activeRunId); else stopFramePolling(true);
+      showToast(`Started ${suiteId} (${isQuick ? 'Quick Smoke' : 'Full Regression'})`);
       jumpToConsole();
-
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(pollActiveRun, 1000);
       pollActiveRun();
     }
-
     function startFramePolling(runId) {
-      const card = document.getElementById('liveBrowserCard');
-      const grid = document.getElementById('liveBrowserGrid');
-      const badge = document.getElementById('liveBrowserBadge');
-      card.style.display = 'block';
-      badge.textContent = 'LIVE';
-      badge.className = 'badge running';
-      grid.innerHTML = '<div class="subtitle">Waiting for bot browser windows...</div>';
+      document.getElementById('liveBrowserCard').style.display = 'block';
+      document.getElementById('liveBrowserBadge').textContent = 'LIVE';
+      document.getElementById('liveBrowserBadge').className = 'badge running';
+      document.getElementById('liveBrowserGrid').innerHTML = '<div class="subtitle">Waiting for bot browser windows...</div>';
       if (framePollTimer) clearInterval(framePollTimer);
       framePollTimer = setInterval(() => pollFrames(runId), 1500);
       pollFrames(runId);
     }
-
-    function stopFramePolling(hideCard = false) {
-      if (framePollTimer) {
-        clearInterval(framePollTimer);
-        framePollTimer = null;
-      }
-      if (hideCard) {
-        document.getElementById('liveBrowserCard').style.display = 'none';
-      }
+    function stopFramePolling(hide = false) {
+      if (framePollTimer) { clearInterval(framePollTimer); framePollTimer = null; }
+      if (hide) document.getElementById('liveBrowserCard').style.display = 'none';
     }
-
     async function pollFrames(runId) {
-      if (!runId) return;
       try {
-        const res = await fetch(`/api/runs/${runId}/frames`);
-        const data = await res.json();
-        if (!data.ok || !data.enabled) return;
-        const card = document.getElementById('liveBrowserCard');
+        const d = await (await fetch(`/api/runs/${runId}/frames`)).json();
+        if (!d.ok || !d.enabled) return;
         const grid = document.getElementById('liveBrowserGrid');
-        card.style.display = 'block';
-        const frames = data.frames || [];
-        if (!frames.length) return;
-        if (grid.querySelector('.subtitle')) {
-          grid.innerHTML = '';
-        }
-        for (const f of frames) {
+        if (!(d.frames || []).length) return;
+        if (grid.querySelector('.subtitle')) grid.innerHTML = '';
+        for (const f of d.frames) {
           let tile = grid.querySelector(`[data-frame-id="${f.id}"]`);
-          const imgUrl = `${f.url}?seq=${f.seq}`;
+          const url = `${f.url}?seq=${f.seq}`;
           if (!tile) {
             tile = document.createElement('div');
             tile.className = 'preview-tile';
             tile.setAttribute('data-frame-id', f.id);
             tile.setAttribute('data-seq', String(f.seq));
-            tile.innerHTML = `
-              <div class="preview-tile-head">
-                <div><strong>${f.name}</strong> <span class="badge ok">LIVE</span></div>
-                <div style="display:flex;gap:8px;align-items:center;">
-                  <span class="subtitle frame-ts">${f.updated_at}</span>
-                  <a href="${f.url}" target="_blank" rel="noopener">Open</a>
-                </div>
-              </div>
-              <img alt="${f.name}" src="${imgUrl}" />
-            `;
+            tile.innerHTML = `<div class="preview-tile-head"><div><strong>${f.name}</strong> <span class="badge ok">LIVE</span></div><div><span class="subtitle fts">${f.updated_at}</span> <a href="${f.url}" target="_blank">Open</a></div></div><img src="${url}" alt="${f.name}" />`;
             grid.appendChild(tile);
           } else if (tile.getAttribute('data-seq') !== String(f.seq)) {
             tile.setAttribute('data-seq', String(f.seq));
-            const img = tile.querySelector('img');
-            if (img) img.src = imgUrl;
-            const ts = tile.querySelector('.frame-ts');
-            if (ts) ts.textContent = f.updated_at;
+            tile.querySelector('img').src = url;
+            tile.querySelector('.fts').textContent = f.updated_at;
           }
         }
       } catch (_) {}
     }
-
     async function pollActiveRun() {
       if (!activeRunId) return;
-      const res = await fetch(`/api/runs/${activeRunId}`);
-      const data = await res.json();
+      const data = await (await fetch(`/api/runs/${activeRunId}`)).json();
       if (!data.ok) return;
       const run = data.run;
-      const logBox = document.getElementById('liveLogs');
-      logBox.textContent = (run.logs || []).join('\n') || 'Running...';
-      logBox.scrollTop = logBox.scrollHeight;
+      const lb = document.getElementById('liveLogs');
+      lb.textContent = (run.logs || []).join('\n');
+      lb.scrollTop = lb.scrollHeight;
+      const c = run.counts || {};
+      document.getElementById('kPass').textContent = c.pass ?? '0';
+      document.getElementById('kFail').textContent = c.fail ?? '0';
+      document.getElementById('kBlocked').textContent = c.blocked ?? '0';
+      document.getElementById('kPending').textContent = c.pending_human ?? '0';
+      document.getElementById('kRec').textContent = run.avg_recovery_s ?? '—';
+      document.getElementById('kGate').textContent = run.release_readiness || '—';
 
-      const badge = document.getElementById('activeRunBadge');
-      badge.textContent = `${run.suite_id}: ${run.status}`;
-      badge.className = 'badge ' + (run.status === 'passed' ? 'ok' : run.status === 'failed' ? 'fail' : 'running');
-
-      if (run.headed && !framePollTimer && run.status === 'running') {
-        startFramePolling(run.run_id);
-      }
+      const b = document.getElementById('activeRunBadge');
+      b.textContent = `${run.suite_id}: ${run.canonical_status || run.status}`;
+      b.className = 'badge ' + badgeClassFor(run.canonical_status || run.status);
 
       if (run.status !== 'running') {
-        clearInterval(pollTimer);
-        pollTimer = null;
-        if (run.headed) {
-          await pollFrames(run.run_id);
-          stopFramePolling(false);
-          const lbBadge = document.getElementById('liveBrowserBadge');
-          lbBadge.textContent = 'FINAL FRAME';
-          lbBadge.className = 'badge';
-        }
+        clearInterval(pollTimer); pollTimer = null;
         if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+        if (run.headed) { await pollFrames(run.run_id); stopFramePolling(false); document.getElementById('liveBrowserBadge').textContent = 'FINAL FRAME'; }
         document.getElementById('stopBtn').style.display = 'none';
         document.getElementById('runningBanner').style.display = 'none';
         document.getElementById('consoleCard').classList.remove('console-active');
-        setButtonsBusy(null);
-        showToast(`Finished ${run.suite_id}: ${run.status.toUpperCase()}`, 6000);
-        loadReports();
+        document.querySelectorAll('.run-suite-btn').forEach(btn => { btn.disabled = false; btn.textContent = 'Run'; });
+        showToast(`Finished ${run.suite_id}: ${run.canonical_status || run.status}`, 6000);
+        loadReports(); loadHistory();
       }
     }
-
-    async function stopActiveRun() {
-      if (!activeRunId) return;
-      await fetch(`/api/runs/${activeRunId}/stop`, { method: 'POST' });
-    }
-
+    async function stopActiveRun() { if (activeRunId) await fetch(`/api/runs/${activeRunId}/stop`, { method: 'POST' }); }
     async function loadReports() {
-      const res = await fetch('/api/reports');
-      const data = await res.json();
-      const tbody = document.getElementById('reportsBody');
-      tbody.innerHTML = '';
-      for (const r of data.reports) {
+      const data = await (await fetch('/api/reports')).json();
+      const tb = document.getElementById('reportsBody');
+      tb.innerHTML = '';
+      for (const r of (data.reports || []).slice(0, 20)) {
+        const links = (r.files || []).filter(f => !f.endsWith('.png')).map(f => `<a href="#" onclick="previewReport('${r.folder}','${f}');return false;">${f}</a>`).join(' · ');
         const tr = document.createElement('tr');
-        const cls = r.status.startsWith('PASS') ? 'ok' : r.status.startsWith('FAIL') ? 'fail' : '';
-        tr.innerHTML = `
-          <td>${r.folder}</td>
-          <td><span class="badge ${cls}">${r.status}</span></td>
-          <td>
-            ${r.has_markdown ? `<a href="#" onclick="previewReport('${r.folder}');return false;">View MD</a> · <a href="/api/reports/${r.folder}/report.md?download=1">Download MD</a>` : ''}
-            ${r.has_json ? ` · <a href="/api/reports/${r.folder}/results.json?download=1">JSON</a>` : ''}
-          </td>
-        `;
-        tbody.appendChild(tr);
+        tr.innerHTML = `<td><code>${r.folder}</code></td><td><span class="badge ${r.mode === 'quick_smoke' ? 'warn' : ''}">${r.mode}</span></td><td><span class="badge ${badgeClassFor(r.status)}">${r.status}</span></td><td>${links}</td>`;
+        tb.appendChild(tr);
       }
     }
-
-    async function previewReport(folder) {
-      const res = await fetch(`/api/reports/${folder}/report.md?raw=1`);
-      const data = await res.json();
+    async function previewReport(folder, file) {
+      const txt = await (await fetch(`/reports/${folder}/${file}`)).text();
       document.getElementById('previewCard').style.display = 'block';
-      document.getElementById('previewTitle').textContent = `Report Preview — ${folder}`;
-      document.getElementById('previewContent').textContent = data.content || '';
+      document.getElementById('previewTitle').textContent = `${folder} / ${file}`;
+      document.getElementById('previewContent').textContent = txt;
+      document.getElementById('previewCard').scrollIntoView({ behavior: 'smooth' });
+    }
+    async function loadHistory() {
+      const data = await (await fetch('/api/history')).json();
+      const hist = data.history || [];
+      const tb = document.getElementById('historyBody');
+      const selA = document.getElementById('cmpA'), selB = document.getElementById('cmpB');
+      tb.innerHTML = '';
+      selA.innerHTML = '<option value="">Baseline run...</option>';
+      selB.innerHTML = '<option value="">Candidate run...</option>';
+      for (const h of hist.slice(0, 20)) {
+        const c = h.counts || {};
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td><code>${h.run_id}</code></td><td>${h.suite_id}</td><td>${h.execution_mode}</td><td>${h.build_sha}${h.build_verified ? '' : ' (unver)'}</td><td><span class="badge ${badgeClassFor(h.status)}">${h.status}</span></td><td>P:${c.pass||0} F:${c.fail||0} B:${c.blocked||0} H:${c.pending_human||0}</td>`;
+        tb.appendChild(tr);
+        const opt = `<option value="${h.run_id}">${h.run_id} — ${h.suite_id} (${h.status})</option>`;
+        selA.insertAdjacentHTML('beforeend', opt);
+        selB.insertAdjacentHTML('beforeend', opt);
+      }
+    }
+    async function compareHistory() {
+      const a = document.getElementById('cmpA').value, b = document.getElementById('cmpB').value;
+      if (!a || !b) return;
+      const d = await (await fetch(`/api/history/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`)).json();
+      document.getElementById('cmpOut').textContent = d.ok
+        ? `Delta (Candidate - Baseline): PASS ${d.delta.pass >= 0 ? '+' : ''}${d.delta.pass}, FAIL ${d.delta.fail >= 0 ? '+' : ''}${d.delta.fail}, BLOCKED ${d.delta.blocked >= 0 ? '+' : ''}${d.delta.blocked}, AvgRecovery ${d.delta.avg_recovery_s}s`
+        : d.error;
+    }
+    async function loadHumanPacks() {
+      const data = await (await fetch('/api/human-evidence')).json();
+      const tb = document.getElementById('humanBody');
+      tb.innerHTML = '';
+      for (const p of (data.packs || [])) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td><strong>${p.platform}</strong></td><td class="subtitle">${p.rtc_ids.join(', ')}</td><td><span class="badge ${badgeClassFor(p.status)}">${p.status}</span></td><td>${(p.submissions || []).length}</td>`;
+        tb.appendChild(tr);
+      }
+    }
+    async function submitHumanEvidence() {
+      const payload = {
+        pack_id: document.getElementById('hePack').value,
+        tester: document.getElementById('heTester').value.trim(),
+        device: document.getElementById('heDevice').value.trim(),
+        verdict: document.getElementById('heVerdict').value,
+        carrier_network: document.getElementById('heCarrier').value.trim(),
+        evidence_url: document.getElementById('heUrl').value.trim(),
+        notes: document.getElementById('heNotes').value.trim(),
+        build_sha: document.getElementById('commitSha').value.trim(),
+      };
+      const d = await (await fetch('/api/human-evidence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })).json();
+      showToast(d.ok ? `Recorded human evidence (${d.submission.pack_id})` : (d.error || 'Error'));
+      if (d.ok) loadHumanPacks();
     }
 
-    initBotGrid();
-    loadConfig();
-    loadScenarios();
-    loadReports();
+    initChipGrid('eTestGrid', 'etest-check', ['E02','E06','E07','E08','E09','E11','E12']);
+    initChipGrid('botGrid', 'bot-check', ['BOT-01','BOT-02','BOT-03','BOT-04','BOT-05','BOT-06','BOT-07','BOT-08']);
+    initChipGrid('journeyGrid', 'jrn-check', ['J1','J2','J3','J4','J5']);
+    initChipGrid('advNetGrid', 'advnet-check', ['asym_up','asym_down','high_latency','high_jitter','combined','gradual_ramp','rapid_fluct','outage_matrix','repeated_outages']);
+    loadConfig(); loadBuildInfo(); loadScenarios(); loadReports(); loadHistory(); loadHumanPacks();
   </script>
 </body>
 </html>

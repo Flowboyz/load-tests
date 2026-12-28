@@ -1,4 +1,4 @@
-"""Command-line entry point for konn3ct_local_testing."""
+"""Command-line entry point for konn3ct_local_testing (full parity with QA Dashboard)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import sys
 from pathlib import Path
 
+from core.build_verifier import verify_deployed_build
 from core.config import load_config
 from core.health import preflight_check
 from core.redactor import redact_text
@@ -27,9 +28,9 @@ def _build_overrides(args: argparse.Namespace) -> dict:
 
 
 def cmd_list() -> int:
-    print("\nAvailable Konn3ct Local & QA Testing Scenarios:\n")
+    print("\nAvailable Konn3ct RTC QA Bot Tester Suites:\n")
     for s in list_scenarios():
-        print(f"  - {s['id']:<26} [{s['category']}] {s['name']}")
+        print(f"  - {s['id']:<28} [{s['category']}] {s['name']}")
         print(f"    {s['description']}")
     print()
     return 0
@@ -54,6 +55,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         options["room"] = args.room
     if args.quick:
         options["quick_mode"] = True
+    elif args.full:
+        options["quick_mode"] = False
+    if args.tests:
+        options["selected_tests"] = [t.strip() for t in args.tests.split(",") if t.strip()]
+    if args.participants is not None:
+        options["participant_count"] = args.participants
+    if args.outages:
+        options["outage_durations"] = args.outages
+    if args.direction:
+        options["impairment_direction"] = args.direction
+    if args.repetitions is not None:
+        options["repetitions"] = args.repetitions
     if args.bots is not None:
         options["bots"] = args.bots
     if args.duration is not None:
@@ -67,46 +80,63 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     run_dir: Path = create_run_dir(scenario.id)
     secrets = [cfg.external_api_key] if cfg.external_api_key else []
+    quick_mode = bool(options.get("quick_mode", False))
 
     def log_cb(msg: str) -> None:
         print(redact_text(msg, secrets), flush=True)
 
-    log_cb(f"Starting '{scenario.name}' against env={cfg.env} ({cfg.frontend_url} / {cfg.api_url})")
+    log_cb(f"Starting '{scenario.name}' [{'QUICK SMOKE' if quick_mode else 'FULL REGRESSION'}] against env={cfg.env}")
+    build_info = asyncio.run(verify_deployed_build(cfg))
     result = asyncio.run(scenario.run(cfg, options, log_cb, run_dir))
-    paths = write_report(run_dir, cfg, scenario.id, scenario.name, result)
-    log_cb(f"Status: {result.get('status')}")
-    log_cb(f"Markdown Report: {paths['markdown_path']}")
-    log_cb(f"JSON Results:    {paths['json_path']}")
-    return 0 if str(result.get("status", "")).startswith("PASS") else 1
+    meta = write_report(
+        run_dir,
+        cfg,
+        scenario.id,
+        scenario.name,
+        result,
+        quick_mode=quick_mode,
+        build_verification=build_info,
+    )
+    log_cb(f"Status:            {meta['status']}")
+    log_cb(f"Release Readiness: {meta['release_readiness']}")
+    log_cb(f"Counts:            {meta['counts']} (reconciled={meta['reconciliation_ok']})")
+    log_cb(f"Markdown Report:   {meta['markdown_path']}")
+    log_cb(f"JSON Results:      {meta['json_path']}")
+    log_cb(f"Manifest:          {meta['manifest_path']}")
+    log_cb(f"Coverage Matrix:   {meta['coverage_path']}")
+    return 0 if str(meta["status"]).startswith(("PASS", "QUICK_SMOKE_PASS")) else 1
 
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
     from dashboard import create_app
 
     app = create_app()
-    host = args.host
-    port = args.port
-    print(f"Konn3ct Testing Dashboard running at http://{host}:{port}", flush=True)
-    app.run(host=host, port=port, debug=False, threaded=True)
+    print(f"Konn3ct RTC QA Bot Tester Dashboard running at http://{args.host}:{args.port}", flush=True)
+    app.run(host=args.host, port=args.port, debug=False, threaded=True)
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Konn3ct Local & QA Testing CLI")
+    parser = argparse.ArgumentParser(description="Konn3ct RTC QA Bot Tester CLI")
     sub = parser.add_subparsers(dest="command", required=True)
-
     sub.add_parser("list", help="List available scenarios")
 
     for name in ("health", "run"):
         p = sub.add_parser(name, help="Preflight health check" if name == "health" else "Run a test scenario")
         if name == "run":
             p.add_argument("suite_id", help="Scenario ID (run 'list' to see IDs)")
-            p.add_argument("--quick", action="store_true", help="Shorten wait durations for fast smoke runs")
+            p.add_argument("--quick", action="store_true", help="Quick Smoke mode (NOT Full Regression)")
+            p.add_argument("--full", action="store_true", help="Full Regression mode")
+            p.add_argument("--tests", default=None, help="Comma-separated test IDs (e.g. E02,E06,E07 or J1,J2)")
+            p.add_argument("--participants", type=int, default=None, help="Participant count for multi_participant_recovery")
+            p.add_argument("--outages", default=None, help="Comma-separated outage durations in seconds")
+            p.add_argument("--direction", choices=["both", "uplink", "downlink", "asymmetric"], default=None)
+            p.add_argument("--repetitions", type=int, default=None, help="Repetition count (1-5)")
             p.add_argument("--bots", type=int, default=None, help="Bot count for local_bot_load")
             p.add_argument("--duration", type=int, default=None, help="Run duration in seconds for local_bot_load")
-            p.add_argument("--ns-mode", default=None, help="Comma-separated Noise Suppression passes: on,off")
-            p.add_argument("--bots-filter", default=None, help="Filter BOT IDs for anp_network_profiles (e.g. BOT-04,BOT-05,BOT-06)")
-            p.add_argument("--soak-minutes", type=float, default=None, help="Soak duration in minutes for soak_test (BOT-12)")
+            p.add_argument("--ns-mode", default=None, help="Comma-separated NS passes: on,off")
+            p.add_argument("--bots-filter", default=None, help="Filter BOT IDs for anp_network_profiles")
+            p.add_argument("--soak-minutes", type=float, default=None, help="Soak duration in minutes")
         p.add_argument("--env", choices=["local", "staging", "custom"], default=None)
         p.add_argument("--frontend-url", default=None)
         p.add_argument("--api-url", default=None)

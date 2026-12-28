@@ -1,4 +1,4 @@
-"""HF002.4 + BOT-09, BOT-10, BOT-11: Video Recovery, PLI Cooldown (5s / 3-attempt cap) & Combined Hotfix Regression."""
+"""HF002.4 + BOT-09..11 Upgraded Video Recovery, Black-Screen Detection & Bounded PLI Suite."""
 
 from __future__ import annotations
 
@@ -7,19 +7,28 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List
 
-from core.browser_harness import BrowserHarness, classify_audio_fault
+from core.browser_harness import BrowserHarness
 from core.config import TargetConfig
 from core.health import preflight_check
-from scenarios.base import BaseScenario, LogCallback, measure_media_window
+from core.media_verifier import evaluate_roster_integrity
+from core.sfu_metrics import fetch_sfu_metrics
+from scenarios.base import (
+    BaseScenario,
+    LogCallback,
+    make_check,
+    verify_pair_media,
+    wait_for_media_recovery,
+)
 
 
 class HF002VideoRecoveryScenario(BaseScenario):
     id = "hf002_video_recovery"
-    name = "HF002.4 Video Recovery, PLI Cap & BOT-09..11 Regression"
+    name = "HF002.4 Video Recovery, Pixel/Black-Screen & PLI Cap"
     category = "browser"
     description = (
-        "Tests all 14 HF002.4 video recovery rows + BOT-09 (mute/audio), BOT-10 (3rd participant join/leave), "
-        "BOT-11 (combined hotfix regression), 5s/15s/30s blackouts, and bounded 5s PLI cooldown / 3-attempt cap."
+        "Tests all 14 HF002.4 video recovery checks + BOT-09/10/11 with distinct Y4M/WAV streams, "
+        "rVFC + canvas black/frozen-frame detection, Web Audio FFT signal checks, strict post-recovery "
+        "checks after repeated drops (#14), and zero local self-preview false positives."
     )
     default_options = {"quick_mode": False}
 
@@ -34,30 +43,43 @@ class HF002VideoRecoveryScenario(BaseScenario):
         if not health["ok"]:
             err = "; ".join(health["errors"]) or "Preflight failed"
             return {
-                "status": "FAIL — PREFLIGHT BLOCKED",
+                "status": "BLOCKED",
                 "room_id": config.room,
+                "checks": [make_check("HF002-PRE", "Preflight Health", "BLOCKED", err, failure_class="INFRA_FAILURE")],
                 "rows": [],
                 "summary": f"Blocked during preflight: {err}",
             }
 
         quick = bool(options.get("quick_mode", False))
         room_id = options.get("room") or config.room or f"playwright-hf002-{uuid.uuid4().hex[:6]}"
-        if room_id in ("dev-local-test", "playwright-dev-test"):
+        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
             room_id = f"playwright-hf002-{uuid.uuid4().hex[:6]}"
 
-        sample_s = 2.5 if quick else 4.0
-        rows: List[Dict[str, str]] = []
+        sample_s = 2.0 if quick else 3.2
+        run_tag = uuid.uuid4().hex[:4]
+        checks: List[Dict[str, Any]] = []
+        rows: List[Dict[str, Any]] = []
 
-        def record(test_name: str, passed: bool, detail: str, status_override: str | None = None) -> None:
+        def record(
+            cid: str,
+            test_name: str,
+            passed: bool,
+            detail: str,
+            *,
+            rtc_ids: List[str],
+            recovery_s: float | None = None,
+            status_override: str | None = None,
+        ) -> None:
             st = status_override or ("PASS" if passed else "FAIL")
-            rows.append({"test": test_name, "status": st, "detail": detail})
-            log_cb(f"[HF002.4] {test_name} -> {st}: {detail}")
+            rows.append({"id": cid, "rtc_ids": rtc_ids, "test": test_name, "status": st, "recovery_s": recovery_s, "detail": detail})
+            checks.append(make_check(cid, test_name, st, detail, rtc_ids=rtc_ids, recovery_s=recovery_s))
+            log_cb(f"[HF002.4] {cid} {test_name} -> {st}: {detail}")
 
         async with BrowserHarness(config, use_netem=True) as harness:
-            sender = await harness.create_participant("HF002 Video Sender", shaped=True)
-            receiver = await harness.create_participant("HF002 Video Receiver", shaped=True)
+            sender = await harness.create_participant(f"HF002 Sender {run_tag}", shaped=True, media_profile_index=0)
+            receiver = await harness.create_participant(f"HF002 Receiver {run_tag}", shaped=True, media_profile_index=1)
             shaping_mode = receiver.shaper.mode if receiver.shaper else "cdp_fallback"
-            log_cb(f"[HF002.4] Joined setup (room={room_id}, emulation={shaping_mode})")
+            log_cb(f"[HF002.4] Room={room_id}, emulation={shaping_mode}, tag={run_tag}")
 
             await sender.join_room(room_id)
             await receiver.join_room(room_id)
@@ -67,127 +89,170 @@ class HF002VideoRecoveryScenario(BaseScenario):
             await receiver.set_camera(True)
             await asyncio.sleep(3.0)
 
-            # 1. Baseline remote video
-            m1 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            vid_ok = m1["frames_decoded_delta"] > 0 and m1["video_time_delta"] > 0.05
-            record("Baseline remote video", vid_ok, f"frames+={m1['frames_decoded_delta']}, time+={m1['video_time_delta']:.2f}s, {m1['rx_width']}x{m1['rx_height']}")
-            await receiver.screenshot(report_dir / "screenshots" / "hf002_baseline_video.png")
-
-            # 2. Mid-call stall recovery (brief 3s drop)
-            await receiver.simulate_network_drop(3.0)
-            await asyncio.sleep(3.5)
-            m2 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            record("Mid-call stall recovery", m2["frames_decoded_delta"] > 0, f"frames+={m2['frames_decoded_delta']}, rx_vid+={m2['rx_video_delta']}")
-
-            # 3. 5-second blackout
-            await sender.simulate_network_drop(5.0)
-            await asyncio.sleep(4.0)
-            m3 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            record("5-second blackout", m3["frames_decoded_delta"] > 0, f"recovered frames+={m3['frames_decoded_delta']}, rx_vid+={m3['rx_video_delta']}")
-
-            # 4. 15-second blackout
-            await sender.simulate_network_drop(15.0 if not quick else 8.0)
-            await asyncio.sleep(5.0)
-            m4 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            record("15-second blackout", m4["frames_decoded_delta"] > 0, f"frames+={m4['frames_decoded_delta']}, time+={m4['video_time_delta']:.2f}s")
-
-            # 5. 30-second blackout (check no duplicate session)
-            await sender.simulate_network_drop(30.0 if not quick else 12.0)
-            await asyncio.sleep(6.0)
-            retry_clicked = await sender.click_retry_connection()
-            if retry_clicked:
-                await asyncio.sleep(4.0)
-            roster = await receiver.get_participant_roster_check()
-            m5 = await measure_media_window(sender, receiver, wait_s=sample_s)
+            # 1. Baseline remote video + audio (distinct Y4M & RGB source match)
+            b1 = await verify_pair_media(sender, receiver, wait_s=sample_s)
             record(
-                "30-second blackout",
-                (m5["rx_video_delta"] > 0 or m5["frames_decoded_delta"] > 0) and roster["duplicateIds"] == 0,
-                f"frames+={m5['frames_decoded_delta']}, dupes={roster['duplicateIds']}, retryClicked={retry_clicked}",
+                "HF002-01", "Baseline remote video & audio", b1["ok"],
+                f"vid={b1['video']['status']}({b1['video']['failure_reason']}, mad={b1['video']['measurements'].get('frameMad')}, rvfc={b1['video']['measurements'].get('rvfcCount')}, rgb={b1['video']['measurements'].get('avgRgb')}) aud={b1['audio']['classification']}",
+                rtc_ids=["RTC-001", "RTC-016"],
+            )
+            await receiver.screenshot(report_dir / "screenshots" / "hf002_baseline.png")
+            sfu_metrics = await fetch_sfu_metrics(config, room_id)
+
+            # 2. Mid-call stall recovery (3s drop)
+            d_mode = await receiver.simulate_network_drop(3.0)
+            r2 = await wait_for_media_recovery(sender, receiver, timeout_s=25.0)
+            record(
+                "HF002-02", "Mid-call stall recovery (3s)", r2["recovered"],
+                f"mode={d_mode}, vid={r2['video']['status']}({r2['video']['failure_reason']}), aud={r2['audio']['classification']}",
+                rtc_ids=["RTC-017", "RTC-026"], recovery_s=r2["recovery_s"],
             )
 
-            # 6. Camera OFF -> ON
+            # 3. 5-second blackout
+            d_mode = await sender.simulate_network_drop(5.0)
+            r3 = await wait_for_media_recovery(sender, receiver, timeout_s=25.0)
+            record(
+                "HF002-03", "5-second blackout recovery", r3["recovered"],
+                f"mode={d_mode}, vid={r3['video']['status']}({r3['video']['failure_reason']}), mad={r3['video']['measurements'].get('frameMad')}, aud={r3['audio']['classification']}",
+                rtc_ids=["RTC-018", "RTC-027"], recovery_s=r3["recovery_s"],
+            )
+
+            # 4. 15-second blackout
+            dur15 = 15.0 if not quick else 8.0
+            await sender.simulate_network_drop(dur15)
+            r4 = await wait_for_media_recovery(sender, receiver, timeout_s=30.0)
+            if not r4["recovered"]:
+                await receiver.screenshot(report_dir / "screenshots" / "hf002_fail_15s.png")
+            record(
+                "HF002-04", f"{int(dur15)}s blackout recovery", r4["recovered"],
+                f"vid={r4['video']['status']}({r4['video']['failure_reason']}), mad={r4['video']['measurements'].get('frameMad')}, aud={r4['audio']['classification']}",
+                rtc_ids=["RTC-018", "RTC-029"], recovery_s=r4["recovery_s"],
+            )
+
+            # 5. 30-second blackout (NO packet-only `or` loophole; checks dupes too!)
+            dur30 = 30.0 if not quick else 12.0
+            await sender.simulate_network_drop(dur30)
+            await asyncio.sleep(3.0)
+            retry_clicked = await sender.click_retry_connection()
+            r5 = await wait_for_media_recovery(sender, receiver, timeout_s=35.0)
+            roster5 = evaluate_roster_integrity(await receiver.get_participant_roster_check())
+            ok5 = r5["recovered"] and roster5["status"] == "PASS"
+            if not ok5:
+                await receiver.screenshot(report_dir / "screenshots" / "hf002_fail_30s.png")
+            record(
+                "HF002-05", f"{int(dur30)}s blackout recovery", ok5,
+                f"vid={r5['video']['status']}({r5['video']['failure_reason']}), aud={r5['audio']['classification']}, roster={roster5['status']}({roster5['detail']}), retry={retry_clicked}",
+                rtc_ids=["RTC-031"], recovery_s=r5["recovery_s"],
+            )
+
+            # 6. Camera OFF -> ON (verifies INTENTIONALLY_OFF + restored moving video)
             await sender.set_camera(False)
             await asyncio.sleep(1.5)
+            v_off = await receiver.verify_remote_video(intentionally_off=True)
             await sender.set_camera(True)
-            await asyncio.sleep(2.5)
-            m6 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            record("Camera OFF -> ON", m6["frames_decoded_delta"] > 0, f"moving frames+={m6['frames_decoded_delta']}")
+            r6 = await wait_for_media_recovery(sender, receiver, timeout_s=20.0, check_audio=False)
+            record(
+                "HF002-06", "Camera OFF -> ON", v_off["status"] == "INTENTIONALLY_OFF" and r6["recovered"],
+                f"offState={v_off['status']}, restoredVid={r6['video']['status']}(mad={r6['video']['measurements'].get('frameMad')}, rgb={r6['video']['measurements'].get('avgRgb')})",
+                rtc_ids=["RTC-019"], recovery_s=r6["recovery_s"],
+            )
 
             # 7. Camera switch (hardware only)
-            record("Camera switch (front/back)", True, "Physical multi-camera device required", status_override="PENDING HUMAN DEVICE TEST")
+            record("HF002-07", "Camera switch (front/back)", True, "Physical multi-camera device required", rtc_ids=["RTC-020", "RTC-021"], status_override="PENDING HUMAN DEVICE TEST")
 
-            # 8. Tab/app resume
+            # 8. Tab/app resume (strict rendered video + audio signal)
             await receiver.background_tab(3.0 if quick else 10.0)
-            await asyncio.sleep(2.0)
-            m8 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            record("Tab/app resume", m8["rx_video_delta"] > 0 and m8["rx_audio_delta"] > 0, f"rx_vid+={m8['rx_video_delta']}, rx_aud+={m8['rx_audio_delta']}")
+            r8 = await wait_for_media_recovery(sender, receiver, timeout_s=20.0)
+            record(
+                "HF002-08", "Tab/app resume", r8["recovered"],
+                f"vid={r8['video']['status']}({r8['video']['failure_reason']}), aud={r8['audio']['classification']}",
+                rtc_ids=["RTC-074"], recovery_s=r8["recovery_s"],
+            )
 
-            # 9. Screen share transition (start -> stop -> return to camera)
-            await sender.start_screen_share()
-            await asyncio.sleep(2.5)
+            # 9. Screen share transition (start -> stop -> return to camera pixels)
+            started_ss = await sender.start_screen_share()
+            await asyncio.sleep(2.0)
             await sender.stop_screen_share()
-            await asyncio.sleep(2.5)
-            m9 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            record("Screen share transition", m9["frames_decoded_delta"] > 0, f"camera frames+={m9['frames_decoded_delta']} after share stop")
+            r9 = await wait_for_media_recovery(sender, receiver, timeout_s=20.0, check_audio=False)
+            record(
+                "HF002-09", "Screen share transition", started_ss and r9["recovered"],
+                f"shareStarted={started_ss}, postStopVid={r9['video']['status']}(mad={r9['video']['measurements'].get('frameMad')}, rgb={r9['video']['measurements'].get('avgRgb')})",
+                rtc_ids=["RTC-079"], recovery_s=r9["recovery_s"],
+            )
 
             # 10. Bandwidth recovery (Poor -> Strong)
             poor = config.anp_profiles.get("ANP-04", {"down_kbps": 350, "up_kbps": 220, "rtt_ms": 340, "jitter_ms": 70, "loss_pct": 9.0})
-            strong = config.anp_profiles.get("ANP-01", {"down_kbps": 25000, "up_kbps": 10000, "rtt_ms": 20, "jitter_ms": 3, "loss_pct": 0.0})
             await receiver.apply_network_profile(poor)
             await asyncio.sleep(4.0)
-            await receiver.apply_network_profile(strong)
-            await asyncio.sleep(4.0)
-            m10 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            record("Bandwidth recovery", m10["frames_decoded_delta"] > 0, f"stabilized frames+={m10['frames_decoded_delta']}, {m10['rx_width']}x{m10['rx_height']}")
+            await receiver.clear_network_profile()
+            r10 = await wait_for_media_recovery(sender, receiver, timeout_s=25.0)
+            record(
+                "HF002-10", "Bandwidth recovery (Poor -> Strong)", r10["recovered"],
+                f"vid={r10['video']['status']}({r10['video']['failure_reason']}, {r10['metrics']['rx_width']}x{r10['metrics']['rx_height']}), aud={r10['audio']['classification']}",
+                rtc_ids=["RTC-048"], recovery_s=r10["recovery_s"],
+            )
 
-            # 11. Audio interoperability (BOT-11) & 12. Mute/unmute during/after recovery (BOT-09)
-            fault_audio = classify_audio_fault(m10["tx_audio_delta"], m10["rx_audio_delta"], m10["receiver"], m10["sender"])
-            record("Audio interoperability (BOT-11)", fault_audio == "Healthy (No Fault)", f"{fault_audio} (rx_aud+={m10['rx_audio_delta']})")
+            # 11. Audio interoperability (BOT-11)
+            record(
+                "HF002-11", "Audio interoperability (BOT-11)", r10["audio"]["status"] == "PASS",
+                f"{r10['audio']['classification']} (rms={r10['audio']['measurements'].get('maxRms')})",
+                rtc_ids=["RTC-007"],
+            )
 
+            # 12. Mute/unmute (BOT-09)
             await sender.set_muted(True)
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.8)
             await sender.set_muted(False)
-            await asyncio.sleep(1.5)
-            m12 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            fault_mute = classify_audio_fault(m12["tx_audio_delta"], m12["rx_audio_delta"], m12["receiver"], m12["sender"])
-            record("Mute/unmute (BOT-09)", fault_mute == "Healthy (No Fault)", f"{fault_mute} after mute/unmute (rx_aud+={m12['rx_audio_delta']})")
+            r12 = await wait_for_media_recovery(sender, receiver, timeout_s=15.0, check_video=False, check_audio=True)
+            record(
+                "HF002-12", "Mute/unmute (BOT-09)", r12["recovered"],
+                f"{r12['audio']['classification']} (rms={r12['audio']['measurements'].get('maxRms')}, hz={r12['audio']['measurements'].get('dominantHz')})",
+                rtc_ids=["RTC-008"], recovery_s=r12["recovery_s"],
+            )
 
             # 13. Join/leave regression (BOT-10)
-            third = await harness.create_participant("BOT-10 Transient Peer", shaped=False)
+            third = await harness.create_participant(f"BOT10 Peer {run_tag}", shaped=False)
             await third.join_room(room_id)
-            await asyncio.sleep(2.5)
-            await third.context.close()
             await asyncio.sleep(2.0)
-            m13 = await measure_media_window(sender, receiver, wait_s=sample_s)
+            await third.context.close()
+            r13 = await wait_for_media_recovery(sender, receiver, timeout_s=20.0)
             record(
-                "Join/leave regression (BOT-10)",
-                m13["frames_decoded_delta"] > 0 and m13["rx_audio_delta"] > 0,
-                f"frames+={m13['frames_decoded_delta']}, rx_aud+={m13['rx_audio_delta']} after 3rd peer left",
+                "HF002-13", "Join/leave regression (BOT-10)", r13["recovered"],
+                f"vid={r13['video']['status']}, aud={r13['audio']['classification']}",
+                rtc_ids=["RTC-002", "RTC-004"], recovery_s=r13["recovery_s"],
             )
 
-            # 14. Repeated recovery (verify 5s PLI cooldown & 3-recovery limit — no PLI storm)
+            # 14. Repeated recovery: MUST verify BOTH bounded PLI AND actual media recovery!
             await receiver.reset_recovery_events()
-            for _ in range(4):
+            cycles = 3 if quick else 5
+            all_cycles_ok = True
+            cycle_notes = []
+            for ci in range(1, cycles + 1):
                 await receiver.simulate_network_drop(2.0)
-                await asyncio.sleep(1.5)
-            m14 = await measure_media_window(sender, receiver, wait_s=sample_s)
-            ws_ev = m14["receiver"].get("ws_recovery_events") or []
-            pli_req_count = len(ws_ev)
-            inbound_pli = m14["inbound_pli_delta"]
-            no_storm = pli_req_count <= 8 and inbound_pli < 30
+                rc = await wait_for_media_recovery(sender, receiver, timeout_s=20.0)
+                if not rc["recovered"]:
+                    all_cycles_ok = False
+                cycle_notes.append(f"c{ci}:{'OK' if rc['recovered'] else 'FAIL'}@{rc['recovery_s']}s")
+            tel14 = await receiver.collect_telemetry()
+            ws_ev = tel14.get("ws_recovery_events") or []
+            bounded = len(ws_ev) <= (cycles * 3)
+            ok14 = all_cycles_ok and bounded
+            if not ok14:
+                await receiver.screenshot(report_dir / "screenshots" / "hf002_fail_repeated.png")
             record(
-                "Repeated recovery (3-cap / 5s PLI cooldown)",
-                no_storm,
-                f"wsRecoveryEvents={pli_req_count}, inboundPliDelta={inbound_pli} (bounded={no_storm})",
+                "HF002-14", f"Repeated recovery ({cycles} cycles + PLI cap)", ok14,
+                f"wsRecoveryEvents={len(ws_ev)} (bounded={bounded}), cycles=[{', '.join(cycle_notes)}]",
+                rtc_ids=["RTC-033", "RTC-092"],
             )
-            await receiver.screenshot(report_dir / "screenshots" / "hf002_after_repeated_recovery.png")
 
-        any_fail = any(r["status"] == "FAIL" for r in rows)
-        status = "FAIL" if any_fail else "PASS (Automated checks; Camera Switch PENDING HUMAN DEVICE TEST)"
+        any_fail = any(c["status"] == "FAIL" for c in checks)
+        status = "FAIL" if any_fail else "PASS (PENDING HUMAN DEVICE TEST)"
         return {
             "status": status,
             "room_id": room_id,
             "shaping_mode": shaping_mode,
+            "checks": checks,
             "rows": rows,
-            "summary": f"HF002.4 video recovery + BOT-09..11 regression ran {len(rows)} checks in `{room_id}`. Status: {status}.",
+            "sfu_metrics": sfu_metrics,
+            "summary": f"HF002.4 video recovery ({shaping_mode}) ran {len(checks)} checks in `{room_id}`.",
         }

@@ -824,6 +824,200 @@ class BrowserParticipant:
             intentionally_muted=intentionally_muted,
         )
 
+    async def install_banner_observer(self) -> None:
+        """Installs a MutationObserver tracking Audio-Only / Live Captions banner transitions."""
+        await self.page.evaluate(
+            r"""() => {
+                const qa = window.__DEV_QA__ || (window.__DEV_QA__ = {});
+                qa.bannerTransitions = [];
+                if (qa.__bannerObserver) {
+                    try { qa.__bannerObserver.disconnect(); } catch (_) {}
+                }
+                const snap = () => {
+                    const el = document.querySelector('[data-testid="weak-connection-banner"]');
+                    const vis = Boolean(el && el.offsetParent !== null);
+                    const stage = window.__KONN3CT_WEBRTC__?.degradationStage || null;
+                    const txt = vis ? (el.innerText || '').trim().slice(0, 120) : '';
+                    const last = qa.bannerTransitions[qa.bannerTransitions.length - 1];
+                    if (!last || last.visible !== vis || last.stage !== stage) {
+                        qa.bannerTransitions.push({ ts: Date.now(), visible: vis, stage, text: txt });
+                    }
+                };
+                snap();
+                const obs = new MutationObserver(() => snap());
+                obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+                qa.__bannerObserver = obs;
+            }"""
+        )
+
+    async def read_banner_transitions(self) -> List[Dict[str, Any]]:
+        return await self.page.evaluate("() => (window.__DEV_QA__?.bannerTransitions || [])")
+
+    async def inspect_dismiss_accessibility(self, activate_via_keyboard: bool = False) -> Dict[str, Any]:
+        """Inspects Dismiss button ARIA label, focusability, touch size, and optional keyboard activation."""
+        info = await self.page.evaluate(
+            r"""() => {
+                const el = document.querySelector('[data-testid="weak-connection-banner"] button[aria-label*="Dismiss" i]')
+                    || Array.from(document.querySelectorAll('button')).find(b => b.offsetParent !== null && (/dismiss/i.test(b.innerText || '') || /dismiss/i.test(b.getAttribute('aria-label') || '')));
+                if (!el) return { found: false };
+                const rect = el.getBoundingClientRect();
+                const tag = el.tagName.toLowerCase();
+                const role = el.getAttribute('role') || (tag === 'button' ? 'button' : '');
+                const tabIdx = el.tabIndex;
+                return {
+                    found: true,
+                    ariaLabel: el.getAttribute('aria-label') || '',
+                    title: el.getAttribute('title') || '',
+                    text: (el.innerText || '').trim(),
+                    role,
+                    width: Math.round(rect.width),
+                    height: Math.round(rect.height),
+                    keyboardFocusable: tabIdx >= 0 && !el.disabled,
+                    disabled: Boolean(el.disabled),
+                    meetsMinTouchTarget: rect.width >= 24 && rect.height >= 24
+                };
+            }"""
+        )
+        if info.get("found") and activate_via_keyboard:
+            btn = self.page.locator('[data-testid="weak-connection-banner"] button[aria-label*="Dismiss" i], button[aria-label*="Dismiss" i]').first
+            try:
+                await btn.focus()
+                await self.page.keyboard.press("Enter")
+                await asyncio.sleep(0.5)
+                still_vis = await self.page.locator('[data-testid="weak-connection-banner"]').count() > 0
+                info["keyboardActivatedDismiss"] = not still_vis
+            except Exception as exc:
+                info["keyboardActivatedDismiss"] = False
+                info["keyboardError"] = str(exc)
+        return info
+
+    async def inspect_meeting_indicators(self) -> Dict[str, Any]:
+        """Captures truthful snapshot of all connection, degradation, and media UI indicators."""
+        return await self.page.evaluate(
+            r"""() => {
+                const body = (document.body?.innerText || '');
+                const headerText = (document.querySelector('header')?.innerText || '');
+                const w = window.__KONN3CT_WEBRTC__;
+                const aoEl = document.querySelector('[data-testid="weak-connection-banner"]');
+                const aoVis = Boolean(aoEl && aoEl.offsetParent !== null);
+                const trVis = /Live Captions Mode/i.test(body);
+                const retryBtn = Array.from(document.querySelectorAll('button')).find(b => b.offsetParent !== null && /retry connection/i.test(b.innerText || ''));
+                const domMatch = body.match(/Meeting\s*[·•]\s*(\d+)\s*participant/i);
+                const micUnmute = Boolean(document.querySelector('button[title="Unmute"], [data-testid="ctrl-unmute"]'));
+                const camOnBtn = Boolean(document.querySelector('button[title="Camera on"], [data-testid="ctrl-camera-on"], button[title*="Turn on camera" i]'));
+                return {
+                    wsOpen: Boolean(w?.ws && w.ws.readyState === 1),
+                    degradationStage: w?.degradationStage || null,
+                    isAudioOnlyMode: Boolean(w?.isAudioOnlyMode),
+                    headerConnected: /\bConnected\b/i.test(headerText) || (/\bConnected\b/i.test(body) && !/\bDisconnected\b/i.test(body)),
+                    reconnectingVisible: /\bReconnecting\b/i.test(headerText) || w?.degradationStage === 'disconnected',
+                    connectionFailedVisible: /Connection Failed/i.test(body),
+                    retryButtonVisible: Boolean(retryBtn),
+                    audioOnlyBannerVisible: aoVis,
+                    audioOnlyText: aoVis ? (aoEl.innerText || '').trim().slice(0, 180) : '',
+                    transcriptModeVisible: trVis,
+                    micMuted: micUnmute,
+                    cameraOff: camOnBtn,
+                    participantCount: domMatch ? Number(domMatch[1]) : 0,
+                    overflowX: document.documentElement.scrollWidth > (document.documentElement.clientWidth + 2),
+                    fontScalePct: document.documentElement.style.fontSize || '100%'
+                };
+            }"""
+        )
+
+    async def set_mobile_layout_and_font(self, width: int = 360, height: int = 640, font_scale_pct: int = 100) -> Dict[str, Any]:
+        """Tests compact viewport orientation & increased font size wrapping without horizontal overflow."""
+        await self.page.set_viewport_size({"width": width, "height": height})
+        await self.page.evaluate(f"document.documentElement.style.fontSize = '{int(font_scale_pct)}%'")
+        await asyncio.sleep(0.4)
+        res = await self.page.evaluate(
+            r"""() => {
+                const aoEl = document.querySelector('[data-testid="weak-connection-banner"]');
+                const rect = aoEl ? aoEl.getBoundingClientRect() : null;
+                return {
+                    viewportW: window.innerWidth,
+                    viewportH: window.innerHeight,
+                    scrollW: document.documentElement.scrollWidth,
+                    clientW: document.documentElement.clientWidth,
+                    overflowX: document.documentElement.scrollWidth > (document.documentElement.clientWidth + 2),
+                    bannerVisible: Boolean(aoEl && aoEl.offsetParent !== null),
+                    bannerClipped: Boolean(rect && (rect.left < -2 || rect.right > window.innerWidth + 2))
+                };
+            }"""
+        )
+        res["fontScalePct"] = font_scale_pct
+        return res
+
+    async def collect_resource_metrics(self) -> Dict[str, Any]:
+        """Collects JS heap, DOM node count, and active peer connection count for soak leak checks."""
+        return await self.page.evaluate(
+            r"""() => {
+                const qa = window.__DEV_QA__ || {};
+                const mem = performance && performance.memory ? performance.memory : null;
+                const pcs = Array.isArray(qa.peerConnections) ? qa.peerConnections : [];
+                const activePcs = pcs.filter(pc => pc && pc.connectionState !== 'closed').length;
+                return {
+                    jsHeapUsedMB: mem ? Number((mem.usedJSHeapSize / (1024 * 1024)).toFixed(2)) : null,
+                    jsHeapTotalMB: mem ? Number((mem.totalJSHeapSize / (1024 * 1024)).toFixed(2)) : null,
+                    domNodes: document.querySelectorAll('*').length,
+                    activePeerConnections: activePcs
+                };
+            }"""
+        )
+
+    async def send_chat_and_check(self, peer: "BrowserParticipant", marker: str) -> bool:
+        """Sends a unique chat marker from self and verifies it renders in peer's chat panel."""
+        await self.trigger_ui_churn([marker])
+        chat_btn = peer.page.locator('[data-testid="panel-chat"], button[title="Chat"]').first
+        if await chat_btn.count() > 0 and await chat_btn.is_visible():
+            await chat_btn.click()
+            await asyncio.sleep(0.5)
+        await asyncio.sleep(0.8)
+        return await peer.page.locator(f"text={marker}").count() > 0
+
+    async def toggle_hand_and_check(self, peer: "BrowserParticipant") -> bool:
+        """Raises hand on self, asserts receiver sees a hand-raise badge increase, then lowers hand."""
+        before = await peer.page.evaluate(
+            "() => (document.body.innerText.match(/raised hand|hand raised|✋|🙋/gi) || []).length"
+        )
+        hand_btn = self.page.locator(
+            '[data-testid="ctrl-raise-hand"], button[title="Raise hand"]'
+        ).first
+        if await hand_btn.count() == 0 or not await hand_btn.is_visible():
+            return False
+        await hand_btn.click()
+        await asyncio.sleep(1.0)
+        after = await peer.page.evaluate(
+            "() => (document.body.innerText.match(/raised hand|hand raised|✋|🙋/gi) || []).length"
+        )
+        lower_btn = self.page.locator(
+            '[data-testid="ctrl-lower-hand"], button[title="Lower hand"], [data-testid="ctrl-raise-hand"], button[title="Raise hand"]'
+        ).first
+        if await lower_btn.count() > 0 and await lower_btn.is_visible():
+            await lower_btn.click()
+        return after > before
+
+    async def send_reaction_and_verify(self, peer: "BrowserParticipant") -> bool:
+        """Counts emoji reactions on peer BEFORE and AFTER click (eliminates static tile-name false positive)."""
+        emoji = "👏"
+        before = await peer.page.evaluate(
+            f"() => (document.body.innerText.match(/{emoji}|🔥|👍/g) || []).length"
+        )
+        react_btn = self.page.locator('button[title="React"], button:has-text("React")').first
+        if await react_btn.count() == 0 or not await react_btn.is_visible():
+            return False
+        await react_btn.click()
+        await asyncio.sleep(0.3)
+        emoji_btn = self.page.locator(f'button:has-text("{emoji}"), button:has-text("🔥"), button:has-text("👍")').first
+        if await emoji_btn.count() == 0 or not await emoji_btn.is_visible():
+            return False
+        await emoji_btn.click()
+        await asyncio.sleep(0.9)
+        after = await peer.page.evaluate(
+            f"() => (document.body.innerText.match(/{emoji}|🔥|👍/g) || []).length"
+        )
+        return after > before
+
     async def screenshot(self, path: Path) -> str:
         path.parent.mkdir(parents=True, exist_ok=True)
         await self.page.screenshot(path=str(path), full_page=False)

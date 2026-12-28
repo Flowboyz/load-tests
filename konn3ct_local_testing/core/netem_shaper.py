@@ -3,18 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import copy
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import aiohttp
+
+_SHAPERS_LOCK = threading.Lock()
+_ACTIVE_SHAPERS: List["NetemShaper"] = []
+
+
+def _cleanup_all_shapers() -> None:
+    with _SHAPERS_LOCK:
+        shapers = list(_ACTIVE_SHAPERS)
+    for sh in shapers:
+        try:
+            sh.cleanup()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all_shapers)
 
 
 def _cmd(args: List[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -50,6 +69,26 @@ def _default_uplink_iface() -> str:
     return "eth0"
 
 
+def _pick_free_subnet_octet() -> int:
+    """Picks an unused /24 octet in 10.201.<oct>.0/24 across live interfaces and class state."""
+    used = set()
+    if os.name == "posix" and shutil.which("ip"):
+        res = _cmd(["ip", "-o", "addr", "show"], check=False)
+        for m in re.finditer(r"10\.201\.(\d{1,3})\.", res.stdout or ""):
+            used.add(int(m.group(1)))
+    with _SHAPERS_LOCK:
+        for sh in _ACTIVE_SHAPERS:
+            parts = sh.subnet_cidr.split(".")
+            if len(parts) >= 3 and parts[2].isdigit():
+                used.add(int(parts[2]))
+        for _ in range(230):
+            cand = NetemShaper._next_octet
+            NetemShaper._next_octet = 10 + ((NetemShaper._next_octet - 9) % 230)
+            if cand not in used:
+                return cand
+    return 10
+
+
 class NetemShaper:
     """Isolates a Playwright browser in a Linux network namespace for real WebRTC UDP shaping."""
 
@@ -66,8 +105,8 @@ class NetemShaper:
         self.veth_host = f"vh_{self.uid}"
         self.veth_ns = f"vn_{self.uid}"
 
-        oct_val = NetemShaper._next_octet
-        NetemShaper._next_octet = 10 + ((NetemShaper._next_octet - 9) % 230)
+        self.subnet_cidr = f"10.201.10.0/24"
+        oct_val = _pick_free_subnet_octet()
         self.subnet_cidr = f"10.201.{oct_val}.0/24"
         self.host_ip = f"10.201.{oct_val}.1"
         self.ns_ip = f"10.201.{oct_val}.2"
@@ -78,6 +117,9 @@ class NetemShaper:
         self._proxy_proc: Optional[subprocess.Popen] = None
         self._cdp_session = None
         self._setup_done = False
+        self.last_applied_profile: Optional[Dict[str, Any]] = None
+        with _SHAPERS_LOCK:
+            _ACTIVE_SHAPERS.append(self)
 
     def setup_namespace(self) -> None:
         """Creates isolated network namespace, veth pair, NAT, and PRIO/netem qdiscs."""
@@ -238,17 +280,47 @@ class NetemShaper:
         self._cdp_session = cdp_session
 
     async def apply_profile(self, profile: Dict[str, Any]) -> Dict[str, Any]:
-        """Applies ANP bandwidth, RTT delay, jitter, and packet loss."""
-        down_kbps = int(profile.get("down_kbps", 25000))
-        up_kbps = int(profile.get("up_kbps", 10000))
-        rtt_ms = float(profile.get("rtt_ms", 20))
-        jitter_ms = float(profile.get("jitter_ms", 3))
-        loss_pct = float(profile.get("loss_pct", 0.0))
+        """Applies ANP/asymmetric bandwidth, RTT delay, jitter, and packet loss independently per direction."""
+        direction = str(profile.get("direction") or "both").strip().lower()
+        base_down_kbps = int(profile.get("down_kbps", 25000))
+        base_up_kbps = int(profile.get("up_kbps", 10000))
+        base_rtt_ms = float(profile.get("rtt_ms", 20))
+        base_jitter_ms = float(profile.get("jitter_ms", 3))
+        base_loss_pct = float(profile.get("loss_pct", 0.0))
+
+        down_delay = float(profile.get("down_rtt_ms", base_rtt_ms / 2.0))
+        up_delay = float(profile.get("up_rtt_ms", base_rtt_ms / 2.0))
+        down_jitter = float(profile.get("down_jitter_ms", base_jitter_ms / 2.0))
+        up_jitter = float(profile.get("up_jitter_ms", base_jitter_ms / 2.0))
+        down_loss = float(profile.get("down_loss_pct", base_loss_pct))
+        up_loss = float(profile.get("up_loss_pct", base_loss_pct))
+        down_kbps = base_down_kbps
+        up_kbps = base_up_kbps
+
+        if direction == "uplink":
+            down_kbps, down_delay, down_jitter, down_loss = 25000, 0.0, 0.0, 0.0
+        elif direction == "downlink":
+            up_kbps, up_delay, up_jitter, up_loss = 10000, 0.0, 0.0, 0.0
+
+        applied_info = {
+            "mode": "linux_netem" if self.use_netem else "cdp_fallback",
+            "direction": direction,
+            "down_kbps": down_kbps,
+            "up_kbps": up_kbps,
+            "down_delay_ms": round(down_delay, 1),
+            "up_delay_ms": round(up_delay, 1),
+            "rtt_ms": round(down_delay + up_delay, 1),
+            "down_jitter_ms": round(down_jitter, 1),
+            "up_jitter_ms": round(up_jitter, 1),
+            "jitter_ms": round(down_jitter + up_jitter, 1),
+            "down_loss_pct": round(down_loss, 2),
+            "up_loss_pct": round(up_loss, 2),
+            "loss_pct": round(max(down_loss, up_loss), 2),
+        }
 
         if self.use_netem:
-            half_delay = max(0.0, rtt_ms / 2.0)
-            half_jitter = max(0.0, jitter_ms / 2.0)
-            limit = 150 if min(down_kbps, up_kbps) < 500 else 500
+            down_limit = 150 if down_kbps < 500 else 500
+            up_limit = 150 if up_kbps < 500 else 500
 
             # Delete existing handle 20: first so any stale rate, loss, or buffered queue is completely flushed
             _cmd(["tc", "qdisc", "del", "dev", self.veth_host, "parent", "1:2", "handle", "20:"], check=False)
@@ -256,30 +328,26 @@ class NetemShaper:
 
             down_cmd = [
                 "tc", "qdisc", "add", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem",
-                "limit", str(limit),
-                "delay", f"{half_delay:.1f}ms", f"{half_jitter:.1f}ms", "rate", f"{down_kbps}kbit",
+                "limit", str(down_limit),
+                "delay", f"{max(0.0, down_delay):.1f}ms", f"{max(0.0, down_jitter):.1f}ms", "rate", f"{down_kbps}kbit",
             ]
             up_cmd = [
                 "ip", "netns", "exec", self.ns_name,
                 "tc", "qdisc", "add", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem",
-                "limit", str(limit),
-                "delay", f"{half_delay:.1f}ms", f"{half_jitter:.1f}ms", "rate", f"{up_kbps}kbit",
+                "limit", str(up_limit),
+                "delay", f"{max(0.0, up_delay):.1f}ms", f"{max(0.0, up_jitter):.1f}ms", "rate", f"{up_kbps}kbit",
             ]
-            if loss_pct > 0:
-                down_cmd.extend(["loss", f"{loss_pct:.2f}%"])
-                up_cmd.extend(["loss", f"{loss_pct:.2f}%"])
+            if down_loss > 0:
+                down_cmd.extend(["loss", f"{down_loss:.2f}%"])
+            if up_loss > 0:
+                up_cmd.extend(["loss", f"{up_loss:.2f}%"])
 
             _cmd(down_cmd)
             _cmd(up_cmd)
-            return {
-                "mode": "linux_netem",
-                "down_kbps": down_kbps,
-                "up_kbps": up_kbps,
-                "rtt_ms": rtt_ms,
-                "jitter_ms": jitter_ms,
-                "loss_pct": loss_pct,
-                "limit": limit,
-            }
+            applied_info["down_limit"] = down_limit
+            applied_info["up_limit"] = up_limit
+            self.last_applied_profile = applied_info
+            return applied_info
 
         if self._cdp_session is not None:
             await self._cdp_session.send("Network.enable")
@@ -287,12 +355,61 @@ class NetemShaper:
                 "Network.emulateNetworkConditions",
                 {
                     "offline": False,
-                    "latency": rtt_ms,
+                    "latency": applied_info["rtt_ms"],
                     "downloadThroughput": int(down_kbps * 1000 / 8),
                     "uploadThroughput": int(up_kbps * 1000 / 8),
                 },
             )
-        return {"mode": "cdp_fallback", "down_kbps": down_kbps, "up_kbps": up_kbps, "rtt_ms": rtt_ms, "loss_pct": loss_pct}
+        self.last_applied_profile = applied_info
+        return applied_info
+
+    async def measure_link_probe(self, target_host: str = "1.1.1.1", count: int = 4) -> Dict[str, Any]:
+        """Runs attributable ping probe inside the netns to verify configured impairment took effect."""
+        if not (self.use_netem and self._setup_done):
+            return {"probe_mode": "unavailable_cdp_fallback", "verified_effective": False}
+
+        def _run_ping() -> subprocess.CompletedProcess:
+            return _cmd(
+                ["ip", "netns", "exec", self.ns_name, "ping", "-c", str(max(2, count)), "-i", "0.25", "-W", "2", target_host],
+                check=False,
+            )
+
+        res = await asyncio.to_thread(_run_ping)
+        out = res.stdout or ""
+        m_loss = re.search(r"(\d+(?:\.\d+)?)%\s+packet loss", out)
+        m_rtt = re.search(r"=\s*[\d.]+/([\d.]+)/[\d.]+/[\d.]+\s*ms", out)
+        loss_measured = float(m_loss.group(1)) if m_loss else None
+        avg_rtt_measured = float(m_rtt.group(1)) if m_rtt else None
+        expected_rtt = float((self.last_applied_profile or {}).get("rtt_ms") or 0.0)
+        verified = avg_rtt_measured is not None and (expected_rtt < 60.0 or avg_rtt_measured >= expected_rtt * 0.5)
+        return {
+            "probe_mode": "linux_netns_icmp",
+            "target": target_host,
+            "avg_rtt_ms": avg_rtt_measured,
+            "loss_pct": loss_measured,
+            "expected_rtt_ms": expected_rtt,
+            "verified_effective": verified,
+        }
+
+    async def apply_fluctuations(
+        self,
+        prof_a: Dict[str, Any],
+        prof_b: Dict[str, Any],
+        cycles: int = 4,
+        step_s: float = 2.5,
+    ) -> None:
+        """Alternates rapidly between two profiles to test banner stability & hysteresis."""
+        for _ in range(max(1, cycles)):
+            await self.apply_profile(prof_a)
+            await asyncio.sleep(step_s)
+            await self.apply_profile(prof_b)
+            await asyncio.sleep(step_s)
+
+    async def apply_gradual_ramp(self, profiles_seq: List[Dict[str, Any]], step_s: float = 3.0) -> None:
+        """Steps gradually through a sequence of profiles (ramp down or ramp up)."""
+        for p in profiles_seq:
+            await self.apply_profile(p)
+            await asyncio.sleep(step_s)
 
     async def clear_shaping(self) -> None:
         """Restores full unshaped network conditions."""
@@ -374,6 +491,9 @@ class NetemShaper:
             except Exception:
                 pass
             self._setup_done = False
+        with _SHAPERS_LOCK:
+            if self in _ACTIVE_SHAPERS:
+                _ACTIVE_SHAPERS.remove(self)
 
 
 def get_default_anp_copy() -> Dict[str, Dict[str, Any]]:

@@ -1,28 +1,31 @@
-"""BOT-12: Long-running stability soak verification (sustained media, errors, DOM stability)."""
+"""BOT-12 Upgraded Long-Running Stability Soak (30m/60m, periodic NetEm drops, resource leak checks)."""
 
 from __future__ import annotations
 
 import asyncio
 import datetime
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List
 
-from core.browser_harness import BrowserHarness, classify_audio_fault
+from core.browser_harness import BrowserHarness
 from core.config import TargetConfig
 from core.health import preflight_check
-from scenarios.base import BaseScenario, LogCallback, measure_media_window
+from core.media_verifier import evaluate_roster_integrity
+from core.sfu_metrics import fetch_sfu_metrics
+from scenarios.base import BaseScenario, LogCallback, make_check, verify_pair_media, wait_for_media_recovery
 
 
 class SoakTestScenario(BaseScenario):
     id = "soak_test"
-    name = "BOT-12: Long-Running Media Stability Soak"
+    name = "BOT-12: Long-Running Media Stability Soak (30m / 60m)"
     category = "browser"
     description = (
-        "Sustains two-party audio + video over a configurable duration (default 15m, quick 2m), "
-        "checking every 30s for sustained RTP flow, console/page errors, and zero phantom duplicates."
+        "Sustains two-party distinct audio + video over configurable duration (Full: 30/60m, Quick: 2m) "
+        "with optional periodic Linux NetEm interruptions (RTC-091), pixel/audio checks, and JS heap/DOM leak tracking (RTC-096)."
     )
-    default_options = {"quick_mode": False, "soak_minutes": 15}
+    default_options = {"quick_mode": False, "soak_minutes": 30, "periodic_drop_s": 0}
 
     async def run(
         self,
@@ -33,72 +36,124 @@ class SoakTestScenario(BaseScenario):
     ) -> Dict[str, Any]:
         health = await preflight_check(config)
         if not health["ok"]:
+            err = "; ".join(health["errors"]) or "Preflight failed"
             return {
-                "status": "FAIL — PREFLIGHT BLOCKED",
+                "status": "BLOCKED",
                 "room_id": config.room,
+                "checks": [make_check("SOAK-PRE", "Preflight Health", "BLOCKED", err, failure_class="INFRA_FAILURE")],
                 "samples": [],
-                "summary": "Target unreachable during preflight.",
+                "summary": err,
             }
 
         quick = bool(options.get("quick_mode", False))
-        soak_minutes = 2.0 if quick else max(1.0, float(options.get("soak_minutes", 15)))
+        soak_minutes = 2.0 if quick else max(1.0, float(options.get("soak_minutes", 30)))
+        periodic_drop_s = int(options.get("periodic_drop_s") or 0)
         interval_s = 15.0 if quick else 30.0
         total_seconds = soak_minutes * 60.0
         room_id = options.get("room") or config.room or f"playwright-soak-{uuid.uuid4().hex[:6]}"
-        if room_id in ("dev-local-test", "playwright-dev-test"):
+        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
             room_id = f"playwright-soak-{uuid.uuid4().hex[:6]}"
+        run_tag = uuid.uuid4().hex[:4]
 
         samples: List[Dict[str, Any]] = []
+        checks: List[Dict[str, Any]] = []
         sustained_failures = 0
+        shaping_mode = "cdp_fallback"
 
-        async with BrowserHarness(config) as harness:
-            sender = await harness.create_participant("BOT-12 Soak Sender")
-            receiver = await harness.create_participant("BOT-12 Soak Receiver")
+        async with BrowserHarness(config, use_netem=True) as harness:
+            sender = await harness.create_participant(f"Soak Sender {run_tag}", shaped=True, media_profile_index=0)
+            receiver = await harness.create_participant(f"Soak Receiver {run_tag}", shaped=True, media_profile_index=1)
+            shaping_mode = sender.shaper.mode if sender.shaper else "cdp_fallback"
             await sender.join_room(room_id)
             await receiver.join_room(room_id)
             await sender.set_muted(False)
             await receiver.set_muted(False)
             await sender.set_camera(True)
+            await receiver.set_camera(True)
             await asyncio.sleep(3.0)
 
-            started = asyncio.get_event_loop().time()
+            base_res = await receiver.collect_resource_metrics()
+            started = time.monotonic()
             tick = 0
-            while (asyncio.get_event_loop().time() - started) < total_seconds:
+            while (time.monotonic() - started) < total_seconds:
                 tick += 1
-                m = await measure_media_window(sender, receiver, wait_s=3.0)
-                fault = classify_audio_fault(m["tx_audio_delta"], m["rx_audio_delta"], m["receiver"], m["sender"])
-                roster = await receiver.get_participant_roster_check()
-                ok = (fault == "Healthy (No Fault)") and m["rx_video_delta"] > 0 and roster["duplicateIds"] == 0
+                rec_s = None
+                if periodic_drop_s > 0 and tick % 3 == 0:
+                    log_cb(f"[BOT-12 #{tick}] Injecting periodic {periodic_drop_s}s NetEm interruption...")
+                    await sender.simulate_network_drop(float(periodic_drop_s))
+                    res = await wait_for_media_recovery(sender, receiver, timeout_s=30.0)
+                    rec_s = res["recovery_s"]
+                else:
+                    res = await verify_pair_media(sender, receiver, wait_s=2.5)
+
+                rost = evaluate_roster_integrity(await receiver.get_participant_roster_check())
+                res_mem = await receiver.collect_resource_metrics()
+                ok = res["ok"] and rost["status"] == "PASS"
                 if not ok:
                     sustained_failures += 1
+                    await receiver.screenshot(report_dir / "screenshots" / f"soak_fail_tick{tick}.png")
+
                 row = {
                     "tick": tick,
                     "ts": datetime.datetime.now().strftime("%H:%M:%S"),
-                    "rx_audio_delta": m["rx_audio_delta"],
-                    "rx_video_delta": m["rx_video_delta"],
-                    "frames_decoded_delta": m["frames_decoded_delta"],
-                    "fault": fault,
-                    "duplicates": roster["duplicateIds"],
+                    "rx_audio_delta": res["metrics"]["rx_audio_delta"],
+                    "rx_video_delta": res["metrics"]["rx_video_delta"],
+                    "frames_decoded_delta": res["metrics"]["frames_decoded_delta"],
+                    "video_status": res["video"]["status"],
+                    "fault": res["audio"]["classification"],
+                    "duplicates": 0 if rost["status"] == "PASS" else 1,
                     "console_errors": len(receiver.console_errors) + len(sender.console_errors),
+                    "js_heap_mb": res_mem.get("jsHeapUsedMB"),
+                    "dom_nodes": res_mem.get("domNodes"),
+                    "active_pcs": res_mem.get("activePeerConnections"),
+                    "recovery_s": rec_s,
                     "ok": ok,
                 }
                 samples.append(row)
                 log_cb(
-                    f"[BOT-12 #{tick}] rxAud+={row['rx_audio_delta']} rxVid+={row['rx_video_delta']} "
-                    f"frames+={row['frames_decoded_delta']} fault={fault} err={row['console_errors']}"
+                    f"[BOT-12 #{tick}] vid={row['video_status']} aud={row['fault']} "
+                    f"heap={row['js_heap_mb']}MB dom={row['dom_nodes']} pcs={row['active_pcs']}"
                 )
-                remaining = total_seconds - (asyncio.get_event_loop().time() - started)
+                remaining = total_seconds - (time.monotonic() - started)
                 if remaining <= 0:
                     break
                 await asyncio.sleep(min(interval_s, remaining))
 
+            end_res = await receiver.collect_resource_metrics()
             await receiver.screenshot(report_dir / "screenshots" / "soak_end.png")
+            sfu_metrics = await fetch_sfu_metrics(config, room_id)
 
-        status = "PASS" if sustained_failures == 0 and len(samples) > 0 else "FAIL"
+        heap_growth = None
+        if base_res.get("jsHeapUsedMB") is not None and end_res.get("jsHeapUsedMB") is not None:
+            heap_growth = round(end_res["jsHeapUsedMB"] - base_res["jsHeapUsedMB"], 2)
+        dom_growth = int(end_res.get("domNodes") or 0) - int(base_res.get("domNodes") or 0)
+
+        rtc_soak = ["RTC-089"] if soak_minutes < 55 else ["RTC-089", "RTC-090"]
+        if periodic_drop_s > 0:
+            rtc_soak.append("RTC-091")
+        checks.append(make_check(
+            "BOT-12-MEDIA", f"Sustained Media Stability ({soak_minutes}m, {len(samples)} ticks)",
+            "PASS" if (sustained_failures == 0 and len(samples) > 0) else "FAIL",
+            f"failed_ticks={sustained_failures}/{len(samples)}, shaping={shaping_mode}",
+            rtc_ids=rtc_soak,
+        ))
+        # Resource leak guard (flag excessive heap growth > 150 MB or DOM explosion > 1500 nodes)
+        leak_ok = (heap_growth is None or heap_growth <= 150.0) and dom_growth <= 1500
+        checks.append(make_check(
+            "BOT-12-RES", "Resource Leak Check (Heap / DOM / PCs)",
+            "PASS" if leak_ok else "FAIL",
+            f"heapDeltaMB={heap_growth}, domDelta={dom_growth}, activePCs={end_res.get('activePeerConnections')}",
+            rtc_ids=["RTC-096"],
+        ))
+
+        any_fail = any(c["status"] == "FAIL" for c in checks)
         return {
-            "status": status,
+            "status": "FAIL" if any_fail else "PASS",
             "room_id": room_id,
             "soak_minutes": soak_minutes,
+            "shaping_mode": shaping_mode,
+            "checks": checks,
             "samples": samples,
-            "summary": f"BOT-12 soak ran {soak_minutes}m ({len(samples)} samples) in `{room_id}`. Failed samples: {sustained_failures}.",
+            "sfu_metrics": sfu_metrics,
+            "summary": f"BOT-12 soak ({soak_minutes}m, {len(samples)} ticks) in `{room_id}`. Failed ticks: {sustained_failures}.",
         }
