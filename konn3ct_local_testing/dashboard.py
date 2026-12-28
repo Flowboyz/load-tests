@@ -410,3 +410,13 @@ def create_app() -> Flask:
         return send_from_directory(str(REPORTS_ROOT), subpath)
 
     return app
+
+
+if __name__ == "__main__":
+    if ENV_PATH.exists():
+        load_dotenv(ENV_PATH, override=False)
+    app = create_app()
+    host = os.getenv("DASHBOARD_HOST") or "0.0.0.0"
+    port = int(os.getenv("DASHBOARD_PORT") or 2004)
+    print(f"Konn3ct RTC QA Bot Tester Portal running at http://{host}:{port}", flush=True)
+    app.run(host=host, port=port, debug=False, threaded=True)
