@@ -976,20 +976,21 @@ class BrowserParticipant:
         return await peer.page.locator(f"text={marker}").count() > 0
 
     async def toggle_hand_and_check(self, peer: "BrowserParticipant") -> bool:
-        """Raises hand on self, asserts receiver sees a hand-raise badge increase, then lowers hand."""
-        before = await peer.page.evaluate(
-            "() => (document.body.innerText.match(/raised hand|hand raised|✋|🙋/gi) || []).length"
-        )
+        """Raises hand on self, asserts receiver sees Konn3ct hand-raise badge increase, then lowers hand."""
+        js_count = """() => document.querySelectorAll('[data-testid^="tile-hand-raised-"], [title*="Raised hand" i], [title*="Hand raised" i]').length"""
+        before = await peer.page.evaluate(js_count)
         hand_btn = self.page.locator(
             '[data-testid="ctrl-raise-hand"], button[title="Raise hand"]'
         ).first
         if await hand_btn.count() == 0 or not await hand_btn.is_visible():
             return False
         await hand_btn.click()
-        await asyncio.sleep(1.0)
-        after = await peer.page.evaluate(
-            "() => (document.body.innerText.match(/raised hand|hand raised|✋|🙋/gi) || []).length"
-        )
+        after = before
+        for _ in range(5):
+            await asyncio.sleep(0.5)
+            after = await peer.page.evaluate(js_count)
+            if after > before:
+                break
         lower_btn = self.page.locator(
             '[data-testid="ctrl-lower-hand"], button[title="Lower hand"], [data-testid="ctrl-raise-hand"], button[title="Raise hand"]'
         ).first

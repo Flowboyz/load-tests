@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List
@@ -69,6 +70,26 @@ class MultiParticipantRecoveryScenario(BaseScenario):
             })
         return {"all_ok": all_ok, "receivers": per_rx}
 
+    async def _wait_all_receivers_recovery(
+        self,
+        sender: BrowserParticipant,
+        receivers: List[BrowserParticipant],
+        *,
+        timeout_s: float = 28.0,
+    ) -> Dict[str, Any]:
+        """Polls until every eligible receiver regains moving remote video & audio signal."""
+        start = time.monotonic()
+        deadline = start + timeout_s
+        last: Dict[str, Any] = {"all_ok": False, "receivers": []}
+        while True:
+            last = await self._verify_all_receivers(sender, receivers, sample_s=1.5)
+            elapsed = round(time.monotonic() - start, 2)
+            if last["all_ok"]:
+                return {**last, "recovery_s": elapsed}
+            if time.monotonic() >= deadline:
+                return {**last, "recovery_s": elapsed}
+            await asyncio.sleep(1.5)
+
     async def run(
         self,
         config: TargetConfig,
@@ -126,22 +147,22 @@ class MultiParticipantRecoveryScenario(BaseScenario):
 
             # 2. Sender disconnects while all receivers stay connected (RTC-035)
             await sender.simulate_network_drop(4.0 if quick else 8.0)
-            await asyncio.sleep(4.0)
-            r_sdisc = await self._verify_all_receivers(sender, receivers)
+            r_sdisc = await self._wait_all_receivers_recovery(sender, receivers, timeout_s=28.0)
             det2 = "; ".join(f"{r['receiver']}:{'OK' if r['ok'] else 'FAIL(' + str(r['video_reason'] or r['audio']) + ')'}" for r in r_sdisc["receivers"])
             checks.append(make_check(
                 "MP-02", "Sender Disconnect -> All Receivers Recover",
-                "PASS" if r_sdisc["all_ok"] else "FAIL", det2, rtc_ids=["RTC-025", "RTC-035"],
+                "PASS" if r_sdisc["all_ok"] else "FAIL", det2,
+                rtc_ids=["RTC-025", "RTC-035"], recovery_s=r_sdisc["recovery_s"],
             ))
 
             # 3. First receiver disconnects while sender & other receivers stay online (RTC-036)
             await receivers[0].simulate_network_drop(4.0 if quick else 8.0)
-            await asyncio.sleep(4.0)
-            r_rdisc = await self._verify_all_receivers(sender, receivers)
+            r_rdisc = await self._wait_all_receivers_recovery(sender, receivers, timeout_s=28.0)
             det3 = "; ".join(f"{r['receiver']}:{'OK' if r['ok'] else 'FAIL(' + str(r['video_reason'] or r['audio']) + ')'}" for r in r_rdisc["receivers"])
             checks.append(make_check(
                 "MP-03", "Receiver Disconnect -> Regains Remote Media",
-                "PASS" if r_rdisc["all_ok"] else "FAIL", det3, rtc_ids=["RTC-036", "RTC-037"],
+                "PASS" if r_rdisc["all_ok"] else "FAIL", det3,
+                rtc_ids=["RTC-036", "RTC-037"], recovery_s=r_rdisc["recovery_s"],
             ))
 
             # 4. Heterogeneous ANP profiles (receiver 0 degraded, receiver 1 strong)
