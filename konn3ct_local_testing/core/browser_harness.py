@@ -15,6 +15,13 @@ from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 from core.audio_asset import ensure_synthetic_wav
 from core.config import TargetConfig
 from core.live_preview import get_active_run_id, live_preview
+from core.media_verifier import (
+    ensure_distinct_wav,
+    ensure_distinct_y4m,
+    get_media_profile,
+    verify_remote_audio_signal,
+    verify_remote_video_rendering,
+)
 from core.netem_shaper import NetemShaper, is_linux_netem_available
 from core.redactor import redact_text
 
@@ -89,12 +96,15 @@ MONITOR_INIT_SCRIPT = r"""
     window.RTCPeerConnection = WrappedPC;
   }
 
-  // 3. Track AudioContext instances
+  // 3. Track AudioContext instances (exclude QA's own temporary probe AudioContext)
   const OrigAC = window.AudioContext || window.webkitAudioContext;
   if (OrigAC) {
+    window.__DEV_QA_ORIG_AC__ = OrigAC;
     const WrappedAC = function (...args) {
       const ac = new OrigAC(...args);
-      state.audioContexts.push(ac);
+      if (!window.__DEV_QA_PROBE_FLAG__) {
+        state.audioContexts.push(ac);
+      }
       return ac;
     };
     WrappedAC.prototype = OrigAC.prototype;
@@ -189,6 +199,7 @@ class BrowserParticipant:
         self.console_errors: List[str] = []
         self.page_errors: List[str] = []
         self._cdp = None
+        self.media_profile: Optional[Dict[str, Any]] = None
 
         page.on("console", self._on_console)
         page.on("pageerror", self._on_pageerror)
@@ -607,7 +618,7 @@ class BrowserParticipant:
 
     async def collect_telemetry(self) -> Dict[str, Any]:
         raw = await self.page.evaluate(
-            """async () => {
+            r"""async () => {
                 const qa = window.__DEV_QA__ || {};
                 let outboundAudioPackets = 0;
                 let outboundAudioBytes = 0;
@@ -671,14 +682,28 @@ class BrowserParticipant:
 
                 const videoElements = Array.from(
                     document.querySelectorAll('video')
-                ).map((el) => ({
-                    videoWidth: Number(el.videoWidth || 0),
-                    videoHeight: Number(el.videoHeight || 0),
-                    currentTime: Number(el.currentTime || 0),
-                    paused: Boolean(el.paused),
-                    readyState: Number(el.readyState || 0),
-                    hasSrcObject: Boolean(el.srcObject)
-                }));
+                ).map((el) => {
+                    let isLocal = el.getAttribute('data-is-local') === 'true' || Boolean(el.closest('[data-is-local="true"]'));
+                    if (!isLocal) {
+                        let node = el.parentElement;
+                        for (let i = 0; i < 6 && node; i++, node = node.parentElement) {
+                            const txt = (node.innerText || '').trim();
+                            if (txt && txt.length < 200) {
+                                if (/\(you\)/i.test(txt)) { isLocal = true; }
+                                break;
+                            }
+                        }
+                    }
+                    return {
+                        videoWidth: Number(el.videoWidth || 0),
+                        videoHeight: Number(el.videoHeight || 0),
+                        currentTime: Number(el.currentTime || 0),
+                        paused: Boolean(el.paused),
+                        readyState: Number(el.readyState || 0),
+                        hasSrcObject: Boolean(el.srcObject),
+                        isLocal
+                    };
+                });
 
                 const acStates = Array.isArray(qa.audioContexts)
                     ? qa.audioContexts.map((ac) => ac.state)
@@ -752,6 +777,53 @@ class BrowserParticipant:
             "page_errors": list(self.page_errors),
         }
 
+    async def verify_remote_video(
+        self,
+        *,
+        expected_sender_name: Optional[str] = None,
+        expected_rgb: Optional[tuple] = None,
+        sample_s: float = 2.0,
+        frames_decoded_delta: Optional[int] = None,
+        rx_video_packets_delta: Optional[int] = None,
+        intentionally_off: bool = False,
+        policy_suppressed: bool = False,
+        static_scene_allowed: bool = False,
+    ) -> Dict[str, Any]:
+        return await verify_remote_video_rendering(
+            self.page,
+            self_name=self.name,
+            expected_sender_name=expected_sender_name,
+            expected_rgb=expected_rgb,
+            sample_s=sample_s,
+            frames_decoded_delta=frames_decoded_delta,
+            rx_video_packets_delta=rx_video_packets_delta,
+            intentionally_off=intentionally_off,
+            policy_suppressed=policy_suppressed,
+            static_scene_allowed=static_scene_allowed,
+        )
+
+    async def verify_remote_audio(
+        self,
+        *,
+        tx_audio_delta: int,
+        rx_audio_delta: int,
+        sender_telemetry: Optional[Dict[str, Any]] = None,
+        receiver_telemetry: Optional[Dict[str, Any]] = None,
+        expected_freq_hz: Optional[float] = None,
+        sample_s: float = 1.5,
+        intentionally_muted: bool = False,
+    ) -> Dict[str, Any]:
+        return await verify_remote_audio_signal(
+            self.page,
+            tx_audio_delta=tx_audio_delta,
+            rx_audio_delta=rx_audio_delta,
+            sender_telemetry=sender_telemetry,
+            receiver_telemetry=receiver_telemetry,
+            expected_freq_hz=expected_freq_hz,
+            sample_s=sample_s,
+            intentionally_muted=intentionally_muted,
+        )
+
     async def screenshot(self, path: Path) -> str:
         path.parent.mkdir(parents=True, exist_ok=True)
         await self.page.screenshot(path=str(path), full_page=False)
@@ -769,7 +841,9 @@ class BrowserHarness:
         self.contexts: List[BrowserContext] = []
         self._launch_args: List[str] = []
         self._shaped_browsers: List[Browser] = []
+        self._extra_browsers: List[Browser] = []
         self._shapers: List[NetemShaper] = []
+        self._chosen_channel: Optional[str] = None
         self._xvfb_proc: Optional[subprocess.Popen] = None
         self._xvfb_display: Optional[str] = None
         self._preview_tasks: List[asyncio.Task] = []
@@ -841,6 +915,7 @@ class BrowserHarness:
                 if channel:
                     launch_kwargs["channel"] = channel
                 self.browser = await self._pw.chromium.launch(**launch_kwargs)
+                self._chosen_channel = channel
                 return self
             except Exception as exc:
                 errors.append(f"{channel or 'chromium'}: {exc}")
@@ -873,6 +948,11 @@ class BrowserHarness:
                     await asyncio.wait_for(br.close(), timeout=5.0)
                 except Exception:
                     pass
+            for br in self._extra_browsers:
+                try:
+                    await asyncio.wait_for(br.close(), timeout=5.0)
+                except Exception:
+                    pass
             for sh in self._shapers:
                 try:
                     sh.cleanup()
@@ -900,10 +980,29 @@ class BrowserHarness:
                         pass
                 self._xvfb_proc = None
 
-    async def create_participant(self, name: str, shaped: bool = False) -> BrowserParticipant:
+    async def create_participant(
+        self,
+        name: str,
+        shaped: bool = False,
+        media_profile_index: Optional[int] = None,
+    ) -> BrowserParticipant:
         assert self.browser is not None
         shaper: Optional[NetemShaper] = None
         target_browser = self.browser
+        participant_args = list(self._launch_args)
+        media_profile: Optional[Dict[str, Any]] = None
+
+        if media_profile_index is not None:
+            media_profile = get_media_profile(media_profile_index)
+            y4m_path = ensure_distinct_y4m(media_profile_index)
+            wav_path = ensure_distinct_wav(media_profile_index)
+            media_profile["y4m_path"] = y4m_path
+            media_profile["wav_path"] = wav_path
+            participant_args = [
+                a for a in participant_args if not a.startswith("--use-file-for-fake-")
+            ]
+            participant_args.append(f"--use-file-for-fake-video-capture={y4m_path}")
+            participant_args.append(f"--use-file-for-fake-audio-capture={wav_path}")
 
         if shaped:
             shaper = NetemShaper(enabled=bool(self.use_netem and self.config.enable_linux_netem))
@@ -911,11 +1010,33 @@ class BrowserHarness:
             if shaper.use_netem:
                 target_browser = await shaper.launch_browser_in_netns(
                     self._pw,
-                    self._launch_args,
+                    participant_args,
                     headed=self._effective_headed,
                     display=self._xvfb_display,
                 )
                 self._shaped_browsers.append(target_browser)
+            elif media_profile_index is not None:
+                launch_kwargs: Dict[str, Any] = {
+                    "headless": not self._effective_headed,
+                    "args": participant_args,
+                }
+                if self._xvfb_display:
+                    launch_kwargs["env"] = {**os.environ, "DISPLAY": self._xvfb_display}
+                if self._chosen_channel:
+                    launch_kwargs["channel"] = self._chosen_channel
+                target_browser = await self._pw.chromium.launch(**launch_kwargs)
+                self._extra_browsers.append(target_browser)
+        elif media_profile_index is not None:
+            launch_kwargs = {
+                "headless": not self._effective_headed,
+                "args": participant_args,
+            }
+            if self._xvfb_display:
+                launch_kwargs["env"] = {**os.environ, "DISPLAY": self._xvfb_display}
+            if self._chosen_channel:
+                launch_kwargs["channel"] = self._chosen_channel
+            target_browser = await self._pw.chromium.launch(**launch_kwargs)
+            self._extra_browsers.append(target_browser)
 
         ctx = await target_browser.new_context(
             permissions=["microphone", "camera"],
@@ -946,4 +1067,6 @@ class BrowserHarness:
 
             self._preview_tasks.append(asyncio.create_task(_capture_loop(page, run_id, frame_id, name)))
 
-        return BrowserParticipant(name=name, context=ctx, page=page, config=self.config, shaper=shaper)
+        bp = BrowserParticipant(name=name, context=ctx, page=page, config=self.config, shaper=shaper)
+        bp.media_profile = media_profile
+        return bp

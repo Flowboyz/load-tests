@@ -31,9 +31,14 @@ async def measure_audio_window(
 
 
 def _max_video_current_time(tel: Dict[str, Any]) -> float:
+    """Returns max currentTime across REMOTE active <video> elements (excludes local self-preview)."""
     vids = tel.get("video_elements") or []
-    active = [float(v.get("currentTime") or 0.0) for v in vids if v.get("hasSrcObject") or v.get("videoWidth", 0) > 0]
-    return max(active) if active else 0.0
+    remote_active = [
+        float(v.get("currentTime") or 0.0)
+        for v in vids
+        if (not v.get("isLocal", False)) and (v.get("hasSrcObject") or v.get("videoWidth", 0) > 0)
+    ]
+    return max(remote_active) if remote_active else 0.0
 
 
 async def measure_media_window(
