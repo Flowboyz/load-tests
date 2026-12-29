@@ -13,7 +13,15 @@ from core.config import TargetConfig
 from core.health import preflight_check
 from core.media_verifier import evaluate_notification_consistency
 from core.sfu_metrics import fetch_sfu_metrics
-from scenarios.base import BaseScenario, LogCallback, make_check, verify_pair_media, wait_for_media_recovery
+from scenarios.base import (
+    BaseScenario,
+    LogCallback,
+    establish_healthy_baseline,
+    make_check,
+    resolve_isolated_room,
+    verify_pair_media,
+    wait_for_media_recovery,
+)
 
 
 class CXNotificationsA11yScenario(BaseScenario):
@@ -45,14 +53,14 @@ class CXNotificationsA11yScenario(BaseScenario):
             }
 
         quick = bool(options.get("quick_mode", False))
-        room_id = options.get("room") or config.room or f"playwright-cx-{uuid.uuid4().hex[:6]}"
-        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
-            room_id = f"playwright-cx-{uuid.uuid4().hex[:6]}"
+        room_id, iso_mode = resolve_isolated_room(config, options, "cx")
         tag = uuid.uuid4().hex[:4]
         checks: List[Dict[str, Any]] = []
         shaping_mode = "cdp_fallback"
+        browser_version = "unknown"
 
         async with BrowserHarness(config, use_netem=True) as harness:
+            browser_version = harness.browser_version
             sender = await harness.create_participant(f"CX Sender {tag}", shaped=True, media_profile_index=0)
             receiver = await harness.create_participant(f"CX Receiver {tag}", shaped=True, media_profile_index=1)
             shaping_mode = receiver.shaper.mode if receiver.shaper else "cdp_fallback"
@@ -65,6 +73,15 @@ class CXNotificationsA11yScenario(BaseScenario):
             await receiver.install_banner_observer()
             await asyncio.sleep(2.5)
             sfu_metrics = await fetch_sfu_metrics(config, room_id)
+
+            _, base_chk, _ = await establish_healthy_baseline(
+                sender, receiver,
+                check_id="CX-BASELINE", name="Clean Link & Healthy Media Baseline",
+                log_cb=log_cb, report_dir=report_dir,
+                timeout_s=10.0, poll_wait_s=1.8,
+                rtc_ids=["RTC-001", "RTC-016"], sfu_metrics=sfu_metrics,
+            )
+            checks.append(base_chk)
 
             # 1. Minor transient fluctuation stays silent (RTC-062)
             await receiver.apply_network_profile(config.anp_profiles["ANP-02"])
@@ -169,12 +186,15 @@ class CXNotificationsA11yScenario(BaseScenario):
                 "PASS" if (reset_ok and rec["recovered"]) else "FAIL",
                 f"resetToNormal={reset_ok}({time.monotonic()-r_start:.1f}s), vid={rec['video']['status']}, aud={rec['audio']['classification']}",
                 rtc_ids=["RTC-056", "RTC-066", "RTC-067"], recovery_s=rec["recovery_s"],
+                diagnostics=rec.get("diagnostics"), execution_scope="stateful",
             ))
 
-        any_fail = any(c["status"] == "FAIL" for c in checks)
+        any_fail = any(c["status"] in ("FAIL", "INCONCLUSIVE") for c in checks)
         return {
             "status": "FAIL" if any_fail else "PASS (WITH BLOCKED)",
             "room_id": room_id,
+            "room_isolation_mode": iso_mode,
+            "browser_version": browser_version,
             "shaping_mode": shaping_mode,
             "checks": checks,
             "sfu_metrics": sfu_metrics,

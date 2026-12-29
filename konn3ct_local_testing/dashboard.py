@@ -26,6 +26,7 @@ from core.netem_shaper import get_default_anp_copy, is_linux_netem_available
 from core.redactor import redact_text
 from core.release_gate import status_to_dashboard_state
 from core.report_builder import REPORTS_ROOT, create_run_dir, write_report
+from core.resource_monitor import capture_host_resources
 from scenarios import get_scenario, list_scenarios
 
 
@@ -43,6 +44,16 @@ class RunManager:
         if not scenario:
             raise ValueError(f"Unknown scenario '{suite_id}'")
 
+        # Prevent concurrent browser/NetEm runs from interfering with each other (QA-07)
+        if scenario.category == "browser":
+            with self._lock:
+                for active in self._runs.values():
+                    if active.get("status") == "running" and active.get("category") == "browser":
+                        raise RuntimeError(
+                            f"Another browser/NetEm run ('{active['suite_id']}', id={active['run_id']}) "
+                            "is currently running. Wait for it to finish or stop it first."
+                        )
+
         cfg = load_config(config_overrides)
         run_id = uuid.uuid4().hex[:8]
         exec_id = uuid.uuid4().hex[:12]
@@ -58,6 +69,7 @@ class RunManager:
             "execution_id": exec_id,
             "suite_id": scenario.id,
             "suite_name": scenario.name,
+            "category": scenario.category,
             "env": cfg.env,
             "frontend_url": cfg.frontend_url,
             "api_url": cfg.api_url,
@@ -114,7 +126,9 @@ class RunManager:
                     else:
                         log_cb(f"[BuildCheck] UNVERIFIED build SHA — {build_info['note']}")
 
+                    host_start = capture_host_resources()
                     res = await scenario.run(cfg, merged_opts, log_cb, run_dir)
+                    host_end = capture_host_resources()
                     meta = write_report(
                         run_dir,
                         cfg,
@@ -124,6 +138,8 @@ class RunManager:
                         execution_id=exec_id,
                         quick_mode=quick_mode,
                         build_verification=build_info,
+                        host_resources_start=host_start,
+                        host_resources_end=host_end,
                     )
                     dur_s = round(time.monotonic() - t0, 1)
                     dash_state = status_to_dashboard_state(meta["status"])
@@ -336,6 +352,8 @@ def create_app() -> Flask:
         try:
             rec = runner.start_run(suite_id, payload.get("config") or {}, payload.get("options") or {})
             return jsonify({"ok": True, "run": rec}), 201
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
 

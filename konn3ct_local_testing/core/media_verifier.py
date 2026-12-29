@@ -404,8 +404,35 @@ async def verify_remote_video_rendering(
             }
 
             if (!target) {
+                const remoteTiles = Array.from(document.querySelectorAll('[data-participant-name], [data-participant-id]')).filter(el => {
+                    if (el.getAttribute('data-is-local') === 'true' || el.closest('[data-is-local="true"]')) return false;
+                    const nm = (el.getAttribute('data-participant-name') || el.innerText || '').trim().toLowerCase();
+                    if (selfLower && nm.includes(selfLower)) return false;
+                    if (/\(you\)/i.test(nm)) return false;
+                    if (targetLower) return nm.includes(targetLower);
+                    return true;
+                });
+                const tileEl = remoteTiles[0] || null;
+                let avatarDisplayed = false;
+                let cameraIndicatorState = 'unknown';
+                let remoteParticipantId = null;
+                if (tileEl) {
+                    remoteParticipantId = tileEl.getAttribute('data-participant-id') || null;
+                    const txt = (tileEl.innerText || '').trim();
+                    const hasInitialsCircle = Boolean(tileEl.querySelector('[class*="rounded-full"]')) || /\b[A-Z]{1,3}\b/.test(txt);
+                    avatarDisplayed = hasInitialsCircle && !tileEl.querySelector('video');
+                    const hasCamOffIcon = Boolean(
+                        tileEl.querySelector('[data-testid*="cam-off" i], [data-testid*="camera-off" i], svg.lucide-video-off, svg[class*="video-off" i]')
+                    );
+                    if (hasCamOffIcon) cameraIndicatorState = 'off';
+                }
                 return {
                     videoFound: false,
+                    videoElementAttached: false,
+                    videoElementVisible: false,
+                    avatarDisplayed,
+                    cameraIndicatorState,
+                    remoteParticipantId,
                     totalVideos: allVideos.length,
                     remoteVideoCount: remoteVideos.length
                 };
@@ -470,8 +497,27 @@ async def verify_remote_video_rendering(
             }
 
             const isBlackScreen = !p1 || meanLumaT1 < 12 || nonBlackRatioT1 < 0.05;
+            const rect = target.getBoundingClientRect();
+            const isVisible = Boolean(target.offsetParent !== null && rect.width > 0 && rect.height > 0);
+            const streamTracks = (target.srcObject && typeof target.srcObject.getVideoTracks === 'function')
+                ? target.srcObject.getVideoTracks()
+                : [];
+            const vTrack = streamTracks[0] || null;
+            const parentTile = target.closest('[data-participant-id], [data-participant-name]') || target.parentElement;
+            const remoteParticipantId = parentTile ? (parentTile.getAttribute('data-participant-id') || null) : null;
+            const hasCamOffIcon = parentTile ? Boolean(
+                parentTile.querySelector('[data-testid*="cam-off" i], [data-testid*="camera-off" i], svg.lucide-video-off, svg[class*="video-off" i]')
+            ) : false;
             return {
                 videoFound: true,
+                videoElementAttached: true,
+                videoElementVisible: isVisible,
+                videoTrackEnabled: vTrack ? Boolean(vTrack.enabled) : null,
+                videoTrackMuted: vTrack ? Boolean(vTrack.muted) : null,
+                videoTrackReadyState: vTrack ? vTrack.readyState : null,
+                avatarDisplayed: false,
+                cameraIndicatorState: hasCamOffIcon ? 'off' : 'on',
+                remoteParticipantId,
                 totalVideos: allVideos.length,
                 remoteVideoCount: remoteVideos.length,
                 videoWidth: Number(target.videoWidth || 0),
@@ -479,11 +525,13 @@ async def verify_remote_video_rendering(
                 readyState: Number(target.readyState || 0),
                 paused: Boolean(target.paused),
                 rvfcCount,
+                videoFramesPresented: rvfcCount,
                 currentTimeDelta: Number((t1 - t0).toFixed(3)),
                 meanLumaT0: Number(meanLumaT0.toFixed(2)),
                 meanLuma: Number(meanLumaT1.toFixed(2)),
                 nonBlackRatio: Number(nonBlackRatioT1.toFixed(3)),
                 frameMad: Number(frameMad.toFixed(3)),
+                pixelMotionDetected: Boolean(frameMad >= 1.0),
                 avgRgb,
                 isBlackScreen,
                 tileLabel: findTileText(target).slice(0, 80)
@@ -636,4 +684,199 @@ async def verify_remote_audio_signal(
         sender_telemetry=sender_telemetry,
         receiver_telemetry=receiver_telemetry,
         expected_freq_hz=expected_freq_hz,
+    )
+
+
+def build_attribution_diagnostics(
+    sender_telemetry: Optional[Dict[str, Any]],
+    receiver_telemetry: Optional[Dict[str, Any]],
+    video_verdict: Optional[Dict[str, Any]],
+    audio_verdict: Optional[Dict[str, Any]],
+    media_metrics: Optional[Dict[str, Any]] = None,
+    *,
+    sender_camera_meta: Optional[Dict[str, Any]] = None,
+    sfu_metrics: Optional[Dict[str, Any]] = None,
+    net_probe: Optional[Dict[str, Any]] = None,
+    host_resources: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Builds the CTO-approved QA-02 structured sender/media_server/receiver/network diagnostics tuple."""
+    s_tel = sender_telemetry or {}
+    r_tel = receiver_telemetry or {}
+    m = media_metrics or {}
+    v_meas = (video_verdict or {}).get("measurements") or {}
+    a_meas = (audio_verdict or {}).get("measurements") or {}
+    cam = sender_camera_meta or {}
+    rx_consumers = r_tel.get("remote_video_consumers") or []
+    first_c = rx_consumers[0] if rx_consumers else {}
+
+    sender_diag = {
+        "camera_requested": cam.get("camera_requested"),
+        "camera_click_succeeded": cam.get("camera_click_succeeded"),
+        "camera_permission": s_tel.get("camera_permission"),
+        "camera_track_enabled": s_tel.get("camera_track_enabled"),
+        "camera_track_ready_state": s_tel.get("camera_track_ready_state"),
+        "camera_source_resolution": s_tel.get("camera_source_resolution"),
+        "video_producer_created": s_tel.get("has_local_video_producer"),
+        "video_frames_encoded": int(m.get("frames_encoded_delta") if m.get("frames_encoded_delta") is not None else s_tel.get("frames_encoded") or 0),
+        "video_packets_sent": int(m.get("tx_video_delta") if m.get("tx_video_delta") is not None else s_tel.get("outbound_video_packets") or 0),
+        "audio_packets_sent": int(m.get("tx_audio_delta") if m.get("tx_audio_delta") is not None else s_tel.get("outbound_audio_packets") or 0),
+        "active_simulcast_layers": s_tel.get("active_simulcast_layers") or [],
+    }
+    media_server_diag = {
+        "producer_id": s_tel.get("local_video_producer_id"),
+        "consumer_id": first_c.get("consumerId"),
+        "producer_paused": s_tel.get("local_video_producer_paused"),
+        "consumer_paused": first_c.get("paused"),
+        "preferred_spatial_layer": first_c.get("preferredSpatialLayer") if first_c else r_tel.get("preferred_spatial_layer"),
+        "current_spatial_layer": first_c.get("currentSpatialLayer") if first_c else r_tel.get("current_spatial_layer"),
+        "available_outgoing_bitrate": s_tel.get("available_outgoing_bitrate"),
+        "keyframe_requests": int(m.get("inbound_pli_delta") or 0),
+        "keyframes_forwarded": int(m.get("outbound_pli_delta") or 0),
+        "sfu_api_status": (sfu_metrics or {}).get("status", "not_queried"),
+    }
+    rx_res = None
+    if v_meas.get("videoWidth") or v_meas.get("videoHeight"):
+        rx_res = f"{v_meas.get('videoWidth', 0)}x{v_meas.get('videoHeight', 0)}"
+    elif m.get("rx_width") or m.get("rx_height"):
+        rx_res = f"{m.get('rx_width', 0)}x{m.get('rx_height', 0)}"
+
+    receiver_diag = {
+        "remote_participant_id": v_meas.get("remoteParticipantId"),
+        "remote_video_consumers_count": len(rx_consumers),
+        "video_packets_received": int(m.get("rx_video_delta") if m.get("rx_video_delta") is not None else r_tel.get("inbound_video_packets") or 0),
+        "video_frames_received": int(m.get("frames_received_delta") if m.get("frames_received_delta") is not None else r_tel.get("frames_received") or 0),
+        "video_frames_decoded": int(m.get("frames_decoded_delta") if m.get("frames_decoded_delta") is not None else r_tel.get("frames_decoded") or 0),
+        "video_frames_dropped": int(m.get("frames_dropped_delta") if m.get("frames_dropped_delta") is not None else r_tel.get("frames_dropped") or 0),
+        "video_frames_presented": v_meas.get("videoFramesPresented", v_meas.get("rvfcCount")),
+        "video_resolution": rx_res,
+        "video_element_attached": bool(v_meas.get("videoElementAttached", v_meas.get("videoFound"))),
+        "video_element_visible": bool(v_meas.get("videoElementVisible", False)),
+        "video_track_enabled": v_meas.get("videoTrackEnabled"),
+        "video_track_muted": v_meas.get("videoTrackMuted"),
+        "avatar_displayed": bool(v_meas.get("avatarDisplayed", False)),
+        "camera_indicator_state": v_meas.get("cameraIndicatorState", "unknown"),
+        "pixel_motion_detected": v_meas.get("pixelMotionDetected"),
+        "frame_mad": v_meas.get("frameMad"),
+        "avg_rgb": v_meas.get("avgRgb"),
+        "audio_packets_received": int(m.get("rx_audio_delta") if m.get("rx_audio_delta") is not None else r_tel.get("inbound_audio_packets") or 0),
+        "audio_rms": a_meas.get("maxRms"),
+        "audio_dominant_hz": a_meas.get("dominantHz"),
+    }
+    network_diag = {
+        "media_rtt_ms": m.get("media_rtt_ms") if m.get("media_rtt_ms") is not None else r_tel.get("media_rtt_ms"),
+        "inbound_video_jitter_ms": m.get("inbound_video_jitter_ms") if m.get("inbound_video_jitter_ms") is not None else r_tel.get("inbound_video_jitter_ms"),
+        "inbound_video_lost_delta": int(m.get("inbound_video_lost_delta") or 0),
+        "icmp_probe": net_probe,
+    }
+    return {
+        "sender": sender_diag,
+        "media_server": media_server_diag,
+        "receiver": receiver_diag,
+        "network": network_diag,
+        "host_infra_healthy": host_resources.get("infra_healthy") if isinstance(host_resources, dict) else None,
+    }
+
+
+def classify_media_failure(
+    diagnostics: Dict[str, Any],
+    video_verdict: Optional[Dict[str, Any]],
+    audio_verdict: Optional[Dict[str, Any]],
+    *,
+    net_probe: Optional[Dict[str, Any]] = None,
+    require_net_probe: bool = False,
+    host_resources: Optional[Dict[str, Any]] = None,
+    check_video: bool = True,
+    check_audio: bool = True,
+) -> Tuple[str, str]:
+    """Evidence-based QA-03 classifier separating APP_DEFECT from harness, infra, netem, and INCONCLUSIVE."""
+    v = video_verdict or {}
+    a = audio_verdict or {}
+    v_ok = (not check_video) or v.get("status") in ("PASS", "INTENTIONALLY_OFF", "POLICY_SUPPRESSED", "SKIPPED")
+    a_ok = (not check_audio) or a.get("status") in ("PASS", "INTENTIONALLY_MUTED", "SKIPPED")
+    if v_ok and a_ok:
+        return ("PASS", "NONE")
+
+    if isinstance(host_resources, dict) and host_resources.get("infra_healthy") is False:
+        return ("FAIL", "INFRASTRUCTURE_ERROR")
+
+    if require_net_probe and isinstance(net_probe, dict):
+        if net_probe.get("verified_effective") is False or net_probe.get("clean") is False:
+            return ("FAIL", "NETWORK_SIMULATION_ERROR")
+
+    s = diagnostics.get("sender") or {}
+    r = diagnostics.get("receiver") or {}
+
+    if not v_ok:
+        v_reason = v.get("failure_reason")
+        # Harness/camera never initialized on sender side
+        if s.get("camera_requested") is False or s.get("camera_click_succeeded") is False:
+            return ("FAIL", "TEST_HARNESS_ERROR")
+        if s.get("camera_permission") == "denied":
+            return ("FAIL", "TEST_HARNESS_ERROR")
+        if (
+            s.get("camera_track_ready_state") in ("ended", None)
+            and not s.get("video_producer_created")
+            and int(s.get("video_packets_sent") or 0) == 0
+            and s.get("camera_click_succeeded") is None
+        ):
+            return ("FAIL", "TEST_HARNESS_ERROR")
+
+        # Video element exists & visible, yet pixel probe produced no MAD measurement
+        if (
+            v_reason in ("FROZEN_VIDEO_DETECTED", "BLACK_SCREEN_DETECTED")
+            and r.get("video_element_attached") is True
+            and r.get("video_element_visible") is True
+            and r.get("frame_mad") is None
+        ):
+            return ("INCONCLUSIVE", "INCONCLUSIVE")
+
+        # Packets sent & received yet missing/avatar/black/frozen/wrong source -> genuine APP_DEFECT
+        if int(s.get("video_packets_sent") or 0) > 0 and int(r.get("video_packets_received") or 0) > 0:
+            if (
+                not r.get("video_element_attached")
+                or r.get("avatar_displayed")
+                or int(r.get("video_frames_decoded") or 0) == 0
+                or v_reason in ("REMOTE_VIDEO_MISSING", "BLACK_SCREEN_DETECTED", "FROZEN_VIDEO_DETECTED", "WRONG_PARTICIPANT_SOURCE", "ZERO_DECODED_FRAMES", "ZERO_DIMENSIONS_OR_NOT_READY")
+            ):
+                return ("FAIL", "APP_DEFECT")
+
+        # Sender actively sending video packets but receiver gets zero -> SFU/transport APP_DEFECT
+        if int(s.get("video_packets_sent") or 0) > 0 and int(r.get("video_packets_received") or 0) == 0:
+            return ("FAIL", "APP_DEFECT")
+
+        # Camera button succeeded and permission granted, yet Konn3ct never created a producer
+        if s.get("camera_click_succeeded") is True and s.get("video_producer_created") is False:
+            return ("FAIL", "APP_DEFECT")
+
+        # Missing sender+receiver packet telemetry prevents honest attribution
+        if int(s.get("video_packets_sent") or 0) == 0 and int(r.get("video_packets_received") or 0) == 0:
+            return ("INCONCLUSIVE", "INCONCLUSIVE")
+
+        return ("FAIL", "APP_DEFECT")
+
+    # Audio-only failure attribution
+    a_cls = str(a.get("classification") or "")
+    if "Probe Unavailable" in a_cls:
+        return ("INCONCLUSIVE", "INCONCLUSIVE")
+    return ("FAIL", "APP_DEFECT")
+
+
+def format_diag_summary(diag: Optional[Dict[str, Any]]) -> str:
+    """Compact one-line diagnostic summary embedded in check details for instant root-cause reading."""
+    if not diag:
+        return ""
+    s = diag.get("sender") or {}
+    r = diag.get("receiver") or {}
+    n = diag.get("network") or {}
+    layers = s.get("active_simulcast_layers") or []
+    layer_str = ",".join(f"{ly.get('rid') or '?'}:{ly.get('width', 0)}x{ly.get('height', 0)}" for ly in layers[:3]) or "none"
+    rtt = n.get("media_rtt_ms")
+    rtt_s = f"{rtt:.0f}ms" if isinstance(rtt, (int, float)) else "n/a"
+    return (
+        f"camReq={s.get('camera_requested')}/clk={s.get('camera_click_succeeded')}/prod={s.get('video_producer_created')} "
+        f"txVid+={s.get('video_packets_sent')} rxVid+={r.get('video_packets_received')} "
+        f"dec+={r.get('video_frames_decoded')} drop+={r.get('video_frames_dropped')} "
+        f"rvfc={r.get('video_frames_presented')} mad={r.get('frame_mad')} res={r.get('video_resolution')} "
+        f"layers=[{layer_str}] attached={r.get('video_element_attached')} avatar={r.get('avatar_displayed')} "
+        f"camInd={r.get('camera_indicator_state')} mediaRtt={rtt_s}"
     )

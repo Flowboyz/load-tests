@@ -200,6 +200,9 @@ class BrowserParticipant:
         self.page_errors: List[str] = []
         self._cdp = None
         self.media_profile: Optional[Dict[str, Any]] = None
+        self.camera_requested: bool = False
+        self.camera_click_succeeded: Optional[bool] = None
+        self.camera_already_on: bool = False
 
         page.on("console", self._on_console)
         page.on("pageerror", self._on_pageerror)
@@ -444,16 +447,31 @@ class BrowserParticipant:
         await self.page.evaluate("window.__DEV_QA__?.resetRecoveryEvents?.()")
 
     async def set_camera(self, enabled: bool) -> bool:
-        sel = (
+        off_btn = self.page.locator(
             '[data-testid="ctrl-camera-off"], button[title="Camera off"], button[title*="Turn off camera" i], [data-testid="ctrl-turn-off-camera"]'
-            if not enabled
-            else '[data-testid="ctrl-camera-on"], button[title="Camera on"], button[title*="Turn on camera" i], [data-testid="ctrl-turn-on-camera"]'
-        )
-        btn = self.page.locator(sel).first
-        if await btn.count() > 0 and await btn.is_visible():
-            await btn.click()
-            return True
-        return False
+        ).first
+        on_btn = self.page.locator(
+            '[data-testid="ctrl-camera-on"], button[title="Camera on"], button[title*="Turn on camera" i], [data-testid="ctrl-turn-on-camera"]'
+        ).first
+        if enabled:
+            self.camera_requested = True
+            if await off_btn.count() > 0 and await off_btn.is_visible():
+                self.camera_already_on = True
+                self.camera_click_succeeded = True
+                return True
+            if await on_btn.count() > 0 and await on_btn.is_visible():
+                await on_btn.click()
+                self.camera_click_succeeded = True
+                return True
+            self.camera_click_succeeded = False
+            return False
+        else:
+            if await on_btn.count() > 0 and await on_btn.is_visible():
+                return True
+            if await off_btn.count() > 0 and await off_btn.is_visible():
+                await off_btn.click()
+                return True
+            return False
 
     async def detect_audio_only_notice(self) -> Dict[str, Any]:
         return await self.page.evaluate(
@@ -627,13 +645,20 @@ class BrowserParticipant:
                 let inboundAudioLost = 0;
                 let outboundVideoPackets = 0;
                 let inboundVideoPackets = 0;
+                let inboundVideoPacketsLost = 0;
+                let inboundVideoJitterMs = null;
+                let framesReceived = 0;
                 let framesDecoded = 0;
+                let framesDropped = 0;
                 let framesEncoded = 0;
                 let frameWidth = 0;
                 let frameHeight = 0;
                 let inboundPliCount = 0;
                 let outboundPliCount = 0;
                 let inboundNackCount = 0;
+                let mediaRttMs = null;
+                let availableOutgoingBitrate = null;
+                const activeSimulcastLayers = [];
 
                 const pcs = [];
                 if (Array.isArray(qa.peerConnections)) pcs.push(...qa.peerConnections);
@@ -658,13 +683,36 @@ class BrowserParticipant:
                                 outboundVideoPackets += Number(r.packetsSent || 0);
                                 framesEncoded += Number(r.framesEncoded || 0);
                                 outboundPliCount += Number(r.pliCount || 0);
+                                activeSimulcastLayers.push({
+                                    rid: r.rid || null,
+                                    ssrc: r.ssrc || null,
+                                    width: Number(r.frameWidth || 0),
+                                    height: Number(r.frameHeight || 0),
+                                    framesEncoded: Number(r.framesEncoded || 0),
+                                    active: r.active !== false
+                                });
                             } else if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
                                 inboundVideoPackets += Number(r.packetsReceived || 0);
+                                inboundVideoPacketsLost += Number(r.packetsLost || 0);
+                                if (typeof r.jitter === 'number') {
+                                    const jMs = Number((r.jitter * 1000).toFixed(2));
+                                    inboundVideoJitterMs = inboundVideoJitterMs === null ? jMs : Math.max(inboundVideoJitterMs, jMs);
+                                }
+                                framesReceived += Number(r.framesReceived || 0);
                                 framesDecoded += Number(r.framesDecoded || 0);
+                                framesDropped += Number(r.framesDropped || 0);
                                 inboundPliCount += Number(r.pliCount || 0);
                                 inboundNackCount += Number(r.nackCount || 0);
                                 if (r.frameWidth) frameWidth = Math.max(frameWidth, Number(r.frameWidth));
                                 if (r.frameHeight) frameHeight = Math.max(frameHeight, Number(r.frameHeight));
+                            } else if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded')) {
+                                if (typeof r.currentRoundTripTime === 'number') {
+                                    const rtt = Number((r.currentRoundTripTime * 1000).toFixed(1));
+                                    mediaRttMs = mediaRttMs === null ? rtt : Math.min(mediaRttMs, rtt);
+                                }
+                                if (typeof r.availableOutgoingBitrate === 'number') {
+                                    availableOutgoingBitrate = Math.round(r.availableOutgoingBitrate);
+                                }
                             }
                         });
                     } catch (_) {}
@@ -714,6 +762,46 @@ class BrowserParticipant:
                     ? (rawAudioTrack.readyState === 'ended' ? 'ended' : (rawAudioTrack.muted ? 'muted' : 'live'))
                     : null;
 
+                const vProd = client?.localVideoProducer || null;
+                const rawVideoTrack = vProd?.track || client?.localVideoTrack || null;
+                let cameraSourceResolution = null;
+                if (rawVideoTrack && typeof rawVideoTrack.getSettings === 'function') {
+                    try {
+                        const s = rawVideoTrack.getSettings();
+                        if (s && (s.width || s.height)) cameraSourceResolution = `${s.width || 0}x${s.height || 0}`;
+                    } catch (_) {}
+                }
+                let cameraPermission = null;
+                try {
+                    if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+                        const perm = await navigator.permissions.query({ name: 'camera' });
+                        cameraPermission = perm.state;
+                    }
+                } catch (_) {}
+
+                const remoteVideoConsumers = [];
+                const rawConsumers = client?.consumers;
+                if (rawConsumers) {
+                    const iter = rawConsumers instanceof Map
+                        ? Array.from(rawConsumers.values())
+                        : (typeof rawConsumers === 'object' ? Object.values(rawConsumers) : []);
+                    for (const c of iter) {
+                        if (!c || (c.kind && c.kind !== 'video')) continue;
+                        const t = c.track || null;
+                        remoteVideoConsumers.push({
+                            consumerId: c.id || null,
+                            producerId: c.producerId || null,
+                            kind: c.kind || 'video',
+                            paused: Boolean(c.paused),
+                            trackEnabled: t ? Boolean(t.enabled) : null,
+                            trackMuted: t ? Boolean(t.muted) : null,
+                            trackReadyState: t ? t.readyState : null,
+                            preferredSpatialLayer: c.preferredSpatialLayer ?? c.currentLayers?.spatialLayer ?? null,
+                            currentSpatialLayer: c.currentSpatialLayer ?? c.currentLayers?.spatialLayer ?? null
+                        });
+                    }
+                }
+
                 const meetingCtx = window.__KONN3CT_MEETING__;
                 const speakingLocal = Boolean(
                     meetingCtx?.participants?.some((p) => (p.isLocal || p.isYou) && p.isSpeaking)
@@ -728,13 +816,28 @@ class BrowserParticipant:
                     inboundAudioLost,
                     outboundVideoPackets,
                     inboundVideoPackets,
+                    inboundVideoPacketsLost,
+                    inboundVideoJitterMs,
+                    framesReceived,
                     framesDecoded,
+                    framesDropped,
                     framesEncoded,
                     frameWidth,
                     frameHeight,
                     inboundPliCount,
                     outboundPliCount,
                     inboundNackCount,
+                    mediaRttMs,
+                    availableOutgoingBitrate,
+                    activeSimulcastLayers,
+                    hasLocalVideoProducer: Boolean(vProd && !vProd.closed),
+                    localVideoProducerId: vProd?.id || null,
+                    localVideoProducerPaused: vProd ? Boolean(vProd.paused) : null,
+                    cameraTrackEnabled: rawVideoTrack ? Boolean(rawVideoTrack.enabled) : null,
+                    cameraTrackReadyState: rawVideoTrack ? rawVideoTrack.readyState : null,
+                    cameraSourceResolution,
+                    cameraPermission,
+                    remoteVideoConsumers,
                     audioElements,
                     videoElements,
                     audioContextStates: acStates,
@@ -757,13 +860,28 @@ class BrowserParticipant:
             "inbound_audio_lost": raw["inboundAudioLost"],
             "outbound_video_packets": raw["outboundVideoPackets"],
             "inbound_video_packets": raw["inboundVideoPackets"],
+            "inbound_video_packets_lost": raw["inboundVideoPacketsLost"],
+            "inbound_video_jitter_ms": raw["inboundVideoJitterMs"],
+            "frames_received": raw["framesReceived"],
             "frames_decoded": raw["framesDecoded"],
+            "frames_dropped": raw["framesDropped"],
             "frames_encoded": raw["framesEncoded"],
             "frame_width": raw["frameWidth"],
             "frame_height": raw["frameHeight"],
             "inbound_pli_count": raw["inboundPliCount"],
             "outbound_pli_count": raw["outboundPliCount"],
             "inbound_nack_count": raw["inboundNackCount"],
+            "media_rtt_ms": raw["mediaRttMs"],
+            "available_outgoing_bitrate": raw["availableOutgoingBitrate"],
+            "active_simulcast_layers": raw["activeSimulcastLayers"],
+            "has_local_video_producer": raw["hasLocalVideoProducer"],
+            "local_video_producer_id": raw["localVideoProducerId"],
+            "local_video_producer_paused": raw["localVideoProducerPaused"],
+            "camera_track_enabled": raw["cameraTrackEnabled"],
+            "camera_track_ready_state": raw["cameraTrackReadyState"],
+            "camera_source_resolution": raw["cameraSourceResolution"],
+            "camera_permission": raw["cameraPermission"],
+            "remote_video_consumers": raw["remoteVideoConsumers"],
             "audio_elements": raw["audioElements"],
             "video_elements": raw["videoElements"],
             "audio_context_states": raw["audioContextStates"],
@@ -1039,6 +1157,7 @@ class BrowserHarness:
         self._extra_browsers: List[Browser] = []
         self._shapers: List[NetemShaper] = []
         self._chosen_channel: Optional[str] = None
+        self.browser_version: str = "unknown"
         self._xvfb_proc: Optional[subprocess.Popen] = None
         self._xvfb_display: Optional[str] = None
         self._preview_tasks: List[asyncio.Task] = []
@@ -1111,6 +1230,10 @@ class BrowserHarness:
                     launch_kwargs["channel"] = channel
                 self.browser = await self._pw.chromium.launch(**launch_kwargs)
                 self._chosen_channel = channel
+                try:
+                    self.browser_version = self.browser.version
+                except Exception:
+                    self.browser_version = "unknown"
                 return self
             except Exception as exc:
                 errors.append(f"{channel or 'chromium'}: {exc}")

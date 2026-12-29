@@ -13,8 +13,18 @@ from core.browser_harness import BrowserHarness
 from core.config import TargetConfig
 from core.health import preflight_check
 from core.media_verifier import evaluate_roster_integrity
+from core.resource_monitor import capture_host_resources
 from core.sfu_metrics import fetch_sfu_metrics
-from scenarios.base import BaseScenario, LogCallback, make_check, verify_pair_media, wait_for_media_recovery
+from scenarios.base import (
+    BaseScenario,
+    LogCallback,
+    establish_healthy_baseline,
+    make_blocked_dependent_check,
+    make_check,
+    resolve_isolated_room,
+    verify_pair_media,
+    wait_for_media_recovery,
+)
 
 
 class SoakTestScenario(BaseScenario):
@@ -50,17 +60,17 @@ class SoakTestScenario(BaseScenario):
         periodic_drop_s = int(options.get("periodic_drop_s") or 0)
         interval_s = 15.0 if quick else 30.0
         total_seconds = soak_minutes * 60.0
-        room_id = options.get("room") or config.room or f"playwright-soak-{uuid.uuid4().hex[:6]}"
-        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
-            room_id = f"playwright-soak-{uuid.uuid4().hex[:6]}"
+        room_id, iso_mode = resolve_isolated_room(config, options, "soak")
         run_tag = uuid.uuid4().hex[:4]
 
         samples: List[Dict[str, Any]] = []
         checks: List[Dict[str, Any]] = []
         sustained_failures = 0
         shaping_mode = "cdp_fallback"
+        browser_version = "unknown"
 
         async with BrowserHarness(config, use_netem=True) as harness:
+            browser_version = harness.browser_version
             sender = await harness.create_participant(f"Soak Sender {run_tag}", shaped=True, media_profile_index=0)
             receiver = await harness.create_participant(f"Soak Receiver {run_tag}", shaped=True, media_profile_index=1)
             shaping_mode = sender.shaper.mode if sender.shaper else "cdp_fallback"
@@ -70,7 +80,32 @@ class SoakTestScenario(BaseScenario):
             await receiver.set_muted(False)
             await sender.set_camera(True)
             await receiver.set_camera(True)
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(2.5)
+            sfu_metrics = await fetch_sfu_metrics(config, room_id)
+
+            base_ok, base_chk, _ = await establish_healthy_baseline(
+                sender, receiver,
+                check_id="BOT-12-BASELINE", name="Clean Link & Healthy Media Baseline",
+                log_cb=log_cb, report_dir=report_dir,
+                timeout_s=12.0, poll_wait_s=2.2,
+                rtc_ids=["RTC-001", "RTC-016"], sfu_metrics=sfu_metrics,
+            )
+            checks.append(base_chk)
+            if not base_ok:
+                checks.append(make_blocked_dependent_check("BOT-12-MEDIA", "Sustained Media Stability", base_chk, execution_scope="stateful"))
+                checks.append(make_blocked_dependent_check("BOT-12-RES", "Resource Leak Check", base_chk, execution_scope="stateful"))
+                return {
+                    "status": base_chk["status"],
+                    "room_id": room_id,
+                    "room_isolation_mode": iso_mode,
+                    "browser_version": browser_version,
+                    "soak_minutes": soak_minutes,
+                    "shaping_mode": shaping_mode,
+                    "checks": checks,
+                    "samples": samples,
+                    "sfu_metrics": sfu_metrics,
+                    "summary": f"BOT-12 soak stopped at baseline gate ({base_chk['failure_class']}) in `{room_id}`.",
+                }
 
             base_res = await receiver.collect_resource_metrics()
             started = time.monotonic()
@@ -131,25 +166,29 @@ class SoakTestScenario(BaseScenario):
         rtc_soak = ["RTC-089"] if soak_minutes < 55 else ["RTC-089", "RTC-090"]
         if periodic_drop_s > 0:
             rtc_soak.append("RTC-091")
+        end_host = capture_host_resources()
         checks.append(make_check(
             "BOT-12-MEDIA", f"Sustained Media Stability ({soak_minutes}m, {len(samples)} ticks)",
             "PASS" if (sustained_failures == 0 and len(samples) > 0) else "FAIL",
             f"failed_ticks={sustained_failures}/{len(samples)}, shaping={shaping_mode}",
-            rtc_ids=rtc_soak,
+            rtc_ids=rtc_soak, execution_scope="stateful",
         ))
         # Resource leak guard (flag excessive heap growth > 150 MB or DOM explosion > 1500 nodes)
-        leak_ok = (heap_growth is None or heap_growth <= 150.0) and dom_growth <= 1500
+        leak_ok = (heap_growth is None or heap_growth <= 150.0) and dom_growth <= 1500 and bool(end_host.get("infra_healthy", True))
         checks.append(make_check(
-            "BOT-12-RES", "Resource Leak Check (Heap / DOM / PCs)",
+            "BOT-12-RES", "Resource Leak Check (Heap / DOM / PCs / Host)",
             "PASS" if leak_ok else "FAIL",
-            f"heapDeltaMB={heap_growth}, domDelta={dom_growth}, activePCs={end_res.get('activePeerConnections')}",
-            rtc_ids=["RTC-096"],
+            f"heapDeltaMB={heap_growth}, domDelta={dom_growth}, activePCs={end_res.get('activePeerConnections')}, hostCpu={end_host.get('cpu_util_pct')}%, memAvailMB={end_host.get('mem_available_mb')}",
+            rtc_ids=["RTC-096"], execution_scope="stateful",
+            diagnostics={"host_resources_end": end_host},
         ))
 
-        any_fail = any(c["status"] == "FAIL" for c in checks)
+        any_fail = any(c["status"] in ("FAIL", "INCONCLUSIVE") for c in checks)
         return {
             "status": "FAIL" if any_fail else "PASS",
             "room_id": room_id,
+            "room_isolation_mode": iso_mode,
+            "browser_version": browser_version,
             "soak_minutes": soak_minutes,
             "shaping_mode": shaping_mode,
             "checks": checks,

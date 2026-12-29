@@ -363,32 +363,143 @@ class NetemShaper:
         self.last_applied_profile = applied_info
         return applied_info
 
-    async def measure_link_probe(self, target_host: str = "1.1.1.1", count: int = 4) -> Dict[str, Any]:
-        """Runs attributable ping probe inside the netns to verify configured impairment took effect."""
+    def get_tc_qdisc_snapshot(self) -> Dict[str, str]:
+        """Captures live tc qdisc state on both host (downlink) and netns (uplink) veth interfaces."""
         if not (self.use_netem and self._setup_done):
-            return {"probe_mode": "unavailable_cdp_fallback", "verified_effective": False}
+            return {}
+        host_out = _cmd(["tc", "qdisc", "show", "dev", self.veth_host], check=False).stdout.strip()
+        ns_out = _cmd(
+            ["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "show", "dev", self.veth_ns],
+            check=False,
+        ).stdout.strip()
+        return {"downlink_host_tc": host_out, "uplink_ns_tc": ns_out}
+
+    async def measure_link_probe(
+        self,
+        target_host: str = "1.1.1.1",
+        count: int = 12,
+        interval_s: float = 0.2,
+    ) -> Dict[str, Any]:
+        """Runs attributable 12-ping probe inside netns + tc qdisc snapshot to verify shaping took effect."""
+        if not (self.use_netem and self._setup_done):
+            return {
+                "probe_mode": "unavailable_cdp_fallback",
+                "verified_effective": False,
+                "sample_count": 0,
+                "tc_snapshot": {},
+            }
+
+        pings = max(4, int(count))
+        iv = max(0.1, float(interval_s))
 
         def _run_ping() -> subprocess.CompletedProcess:
             return _cmd(
-                ["ip", "netns", "exec", self.ns_name, "ping", "-c", str(max(2, count)), "-i", "0.25", "-W", "2", target_host],
+                [
+                    "ip", "netns", "exec", self.ns_name,
+                    "ping", "-c", str(pings), "-i", f"{iv:.2f}", "-W", "2", target_host,
+                ],
                 check=False,
             )
 
         res = await asyncio.to_thread(_run_ping)
         out = res.stdout or ""
         m_loss = re.search(r"(\d+(?:\.\d+)?)%\s+packet loss", out)
-        m_rtt = re.search(r"=\s*[\d.]+/([\d.]+)/[\d.]+/[\d.]+\s*ms", out)
+        m_rtt = re.search(r"=\s*[\d.]+/([\d.]+)/([\d.]+)/([\d.]+)\s*ms", out)
         loss_measured = float(m_loss.group(1)) if m_loss else None
         avg_rtt_measured = float(m_rtt.group(1)) if m_rtt else None
-        expected_rtt = float((self.last_applied_profile or {}).get("rtt_ms") or 0.0)
-        verified = avg_rtt_measured is not None and (expected_rtt < 60.0 or avg_rtt_measured >= expected_rtt * 0.5)
+        max_rtt_measured = float(m_rtt.group(2)) if m_rtt else None
+        jitter_mdev_measured = float(m_rtt.group(3)) if m_rtt else None
+
+        tc_snap = self.get_tc_qdisc_snapshot()
+        prof = self.last_applied_profile or {}
+        expected_rtt = float(prof.get("rtt_ms") or 0.0)
+        expected_loss = float(prof.get("loss_pct") or 0.0)
+        expected_down_kbps = int(prof.get("down_kbps") or 0)
+        expected_up_kbps = int(prof.get("up_kbps") or 0)
+
+        down_tc = tc_snap.get("downlink_host_tc", "")
+        up_tc = tc_snap.get("uplink_ns_tc", "")
+        combined_tc = f"{down_tc}\n{up_tc}"
+
+        tc_has_loss = ("loss " in combined_tc) if expected_loss > 0 else True
+        tc_has_rate = True
+        if 0 < expected_down_kbps < 25000 and "rate " not in down_tc:
+            tc_has_rate = False
+        if 0 < expected_up_kbps < 10000 and "rate " not in up_tc:
+            tc_has_rate = False
+
+        rtt_ok = (avg_rtt_measured is not None) and (expected_rtt < 60.0 or avg_rtt_measured >= expected_rtt * 0.5)
+        verified = bool(rtt_ok and tc_has_loss and tc_has_rate)
+
         return {
             "probe_mode": "linux_netns_icmp",
             "target": target_host,
+            "sample_count": pings,
             "avg_rtt_ms": avg_rtt_measured,
+            "max_rtt_ms": max_rtt_measured,
+            "jitter_mdev_ms": jitter_mdev_measured,
             "loss_pct": loss_measured,
             "expected_rtt_ms": expected_rtt,
+            "expected_loss_pct": expected_loss,
+            "tc_has_loss": tc_has_loss,
+            "tc_has_rate": tc_has_rate,
+            "tc_snapshot": tc_snap,
             "verified_effective": verified,
+        }
+
+    async def verify_clean_link(
+        self,
+        target_host: str = "1.1.1.1",
+        count: int = 6,
+    ) -> Dict[str, Any]:
+        """Verifies NO residual netem rate/loss limits remain and ICMP path is healthy before a test."""
+        if not (self.use_netem and self._setup_done):
+            return {
+                "clean": True,
+                "probe_mode": "cdp_fallback",
+                "tc_clean": True,
+                "avg_rtt_ms": None,
+                "loss_pct": None,
+                "tc_snapshot": {},
+                "reason": "CDP fallback mode (no Linux tc qdisc attached).",
+            }
+
+        tc_snap = self.get_tc_qdisc_snapshot()
+        combined_tc = f"{tc_snap.get('downlink_host_tc', '')}\n{tc_snap.get('uplink_ns_tc', '')}"
+        has_stale_loss = "loss " in combined_tc
+        has_stale_rate = "rate " in combined_tc
+        tc_clean = (not has_stale_loss) and (not has_stale_rate)
+
+        def _run_ping() -> subprocess.CompletedProcess:
+            return _cmd(
+                ["ip", "netns", "exec", self.ns_name, "ping", "-c", str(max(3, count)), "-i", "0.2", "-W", "2", target_host],
+                check=False,
+            )
+
+        res = await asyncio.to_thread(_run_ping)
+        out = res.stdout or ""
+        m_loss = re.search(r"(\d+(?:\.\d+)?)%\s+packet loss", out)
+        m_rtt = re.search(r"=\s*[\d.]+/([\d.]+)/([\d.]+)/([\d.]+)\s*ms", out)
+        loss_measured = float(m_loss.group(1)) if m_loss else None
+        avg_rtt_measured = float(m_rtt.group(1)) if m_rtt else None
+
+        icmp_clean = (loss_measured == 0.0) and (avg_rtt_measured is not None) and (avg_rtt_measured < 150.0)
+        clean = tc_clean and icmp_clean
+        reasons = []
+        if has_stale_loss:
+            reasons.append("stale tc loss rule detected")
+        if has_stale_rate:
+            reasons.append("stale tc rate limit detected")
+        if not icmp_clean:
+            reasons.append(f"ICMP probe unhealthy (avg_rtt={avg_rtt_measured}ms, loss={loss_measured}%)")
+        return {
+            "clean": clean,
+            "probe_mode": "linux_netns_icmp",
+            "tc_clean": tc_clean,
+            "avg_rtt_ms": avg_rtt_measured,
+            "loss_pct": loss_measured,
+            "tc_snapshot": tc_snap,
+            "reason": "; ".join(reasons) if reasons else "clean link verified",
         }
 
     async def apply_fluctuations(
@@ -411,20 +522,26 @@ class NetemShaper:
             await self.apply_profile(p)
             await asyncio.sleep(step_s)
 
-    async def clear_shaping(self) -> None:
-        """Restores full unshaped network conditions."""
+    async def clear_shaping(self, verify: bool = False) -> Optional[Dict[str, Any]]:
+        """Restores full unshaped network conditions (and optionally verifies clean link)."""
+        self.last_applied_profile = None
         if self.use_netem and self._setup_done:
             _cmd(["tc", "qdisc", "del", "dev", self.veth_host, "parent", "1:2", "handle", "20:"], check=False)
             _cmd(["tc", "qdisc", "add", "dev", self.veth_host, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=True)
             _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "del", "dev", self.veth_ns, "parent", "1:2", "handle", "20:"], check=False)
             _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "add", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=True)
-            return
+            if verify:
+                return await self.verify_clean_link()
+            return None
 
         if self._cdp_session is not None:
             await self._cdp_session.send(
                 "Network.emulateNetworkConditions",
                 {"offline": False, "latency": 10, "downloadThroughput": -1, "uploadThroughput": -1},
             )
+        if verify:
+            return {"clean": True, "probe_mode": "cdp_fallback", "tc_clean": True, "reason": "CDP reset"}
+        return None
 
     async def blackout(self, duration_s: float) -> str:
         """Drops 100% of WebRTC UDP + signaling TCP traffic (keeping CDP alive) for duration_s."""

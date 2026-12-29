@@ -1,4 +1,4 @@
-"""BOT-01..08 Upgraded ANP Network Profiles, Attributable NetEm Probe, Outages & Audio-Only Suite."""
+"""BOT-01..08 Upgraded ANP Network Profiles, Baseline Gate, Fixed BOT-03 Logic & 12-Ping Probe."""
 
 from __future__ import annotations
 
@@ -12,15 +12,41 @@ from core.browser_harness import BrowserHarness
 from core.config import TargetConfig
 from core.health import preflight_check
 from core.media_verifier import evaluate_roster_integrity
+from core.resource_monitor import capture_host_resources
 from core.sfu_metrics import fetch_sfu_metrics
 from scenarios.base import (
     BaseScenario,
     LogCallback,
+    establish_healthy_baseline,
+    make_blocked_dependent_check,
     make_check,
     parse_outage_durations,
+    resolve_isolated_room,
     verify_pair_media,
     wait_for_media_recovery,
 )
+
+
+def evaluate_anp_profile_verdict(
+    bot_id: str,
+    *,
+    audio_ok: bool,
+    video_ok: bool,
+    scaled_ok: bool,
+    banner_shown: bool,
+    policy_suppressed: bool = False,
+) -> bool:
+    """Pure, auditable acceptance logic for BOT-01..06 (QA-04 fixes BOT-03 false positive)."""
+    if bot_id in ("BOT-01", "BOT-02"):
+        return bool(audio_ok and video_ok and (not banner_shown))
+    if bot_id == "BOT-03":
+        # Fixed QA-04: Constrained profile MUST keep moving video visible (scaled down) AND audio healthy.
+        return bool(audio_ok and video_ok and scaled_ok)
+    if bot_id == "BOT-04":
+        # Poor profile: audio MUST stay healthy; video either stays visible or Audio-Only notice explains fallback.
+        return bool(audio_ok and (video_ok or banner_shown))
+    # BOT-06 Extreme: audio MUST stay usable; video either suppressed by policy/banner or still visible.
+    return bool(audio_ok and (video_ok or policy_suppressed or banner_shown))
 
 
 class ANPNetworkProfilesScenario(BaseScenario):
@@ -28,8 +54,8 @@ class ANPNetworkProfilesScenario(BaseScenario):
     name = "BOT-01..08: ANP Network Profiles, Outages & Audio-Only"
     category = "browser"
     description = (
-        "Executes BOT-01..08 via real Linux tc netem with attributable ICMP probes, distinct Y4M/WAV media, "
-        "video scaling/suppression verification, strict BOT-07/08 notice checks, and independent BOT-05 outages."
+        "Executes BOT-01..08 with mandatory healthy baseline gate, fixed BOT-03/04/06 acceptance logic, "
+        "real Linux tc netem 12-ping + tc qdisc probes, clean-link checks before each outage, and full diagnostics."
     )
     default_options = {
         "quick_mode": False,
@@ -51,7 +77,7 @@ class ANPNetworkProfilesScenario(BaseScenario):
             return {
                 "status": "BLOCKED",
                 "room_id": config.room,
-                "checks": [make_check("ANP-PRE", "Preflight Health", "BLOCKED", err, failure_class="INFRA_FAILURE")],
+                "checks": [make_check("ANP-PRE", "Preflight Health", "BLOCKED", err, failure_class="INFRASTRUCTURE_ERROR")],
                 "bot_results": [],
                 "outage_results": [],
                 "summary": f"Blocked during preflight: {err}",
@@ -62,18 +88,19 @@ class ANPNetworkProfilesScenario(BaseScenario):
         if options.get("bots_filter"):
             selected = {b.strip().upper() for b in str(options["bots_filter"]).split(",") if b.strip()}
 
-        room_id = options.get("room") or config.room or f"playwright-anp-{uuid.uuid4().hex[:6]}"
-        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
-            room_id = f"playwright-anp-{uuid.uuid4().hex[:6]}"
-
-        sample_s = 2.2 if quick else 3.5
-        settle_s = 3.0 if quick else 5.5
+        room_id, iso_mode = resolve_isolated_room(config, options, "anp")
+        sample_s = 2.2 if quick else 3.2
+        settle_s = 3.0 if quick else 5.0
         bot_results: List[Dict[str, Any]] = []
         outage_results: List[Dict[str, Any]] = []
         checks: List[Dict[str, Any]] = []
         profiles = config.anp_profiles
+        browser_version = "unknown"
+        shaping_mode = "cdp_fallback"
+        sfu_metrics: Dict[str, Any] = {"status": "not_queried"}
 
         async with BrowserHarness(config, use_netem=True) as harness:
+            browser_version = harness.browser_version
             run_tag = uuid.uuid4().hex[:4]
             sender = await harness.create_participant(f"ANP Sender {run_tag}", shaped=True, media_profile_index=0)
             receiver = await harness.create_participant(f"ANP Receiver {run_tag}", shaped=True, media_profile_index=1)
@@ -87,6 +114,42 @@ class ANPNetworkProfilesScenario(BaseScenario):
             await sender.set_camera(True)
             await receiver.set_camera(True)
             await asyncio.sleep(2.5)
+            sfu_metrics = await fetch_sfu_metrics(config, room_id)
+
+            # QA-01: Mandatory healthy media baseline gate before any ANP profile or outage
+            base_ok, base_chk, _ = await establish_healthy_baseline(
+                sender,
+                receiver,
+                check_id="ANP-BASELINE",
+                name="Clean Link & Healthy Media Baseline",
+                log_cb=log_cb,
+                report_dir=report_dir,
+                timeout_s=12.0,
+                poll_wait_s=sample_s,
+                rtc_ids=["RTC-001", "RTC-016"],
+                sfu_metrics=sfu_metrics,
+            )
+            checks.append(base_chk)
+
+            if not base_ok:
+                for bid in ("BOT-01", "BOT-02", "BOT-03", "BOT-04", "BOT-06", "BOT-07", "BOT-08", "BOT-05"):
+                    if bid in selected:
+                        checks.append(make_blocked_dependent_check(
+                            bid, f"{bid} (Blocked by Baseline)", base_chk,
+                            execution_scope="stateful" if bid == "BOT-08" else "independent",
+                        ))
+                return {
+                    "status": base_chk["status"],
+                    "room_id": room_id,
+                    "room_isolation_mode": iso_mode,
+                    "browser_version": browser_version,
+                    "shaping_mode": shaping_mode,
+                    "checks": checks,
+                    "bot_results": bot_results,
+                    "outage_results": outage_results,
+                    "sfu_metrics": sfu_metrics,
+                    "summary": f"ANP suite stopped at baseline gate ({base_chk['failure_class']}) in `{room_id}` to prevent cascading defects.",
+                }
 
             notice_under_strong = False
             baseline_width = 0
@@ -94,27 +157,32 @@ class ANPNetworkProfilesScenario(BaseScenario):
             anp_map = [
                 ("BOT-01", "ANP-01", "P1", ["RTC-041"], "HD audio/video without unnecessary adaptation"),
                 ("BOT-02", "ANP-02", "P1", ["RTC-042"], "Stable audio and adaptive video; no Audio-Only banner"),
-                ("BOT-03", "ANP-03", "P1", ["RTC-043"], "Video scales down; controlled audio signal protected"),
-                ("BOT-04", "ANP-04", "P0", ["RTC-044"], "Audio prioritized, video reduced"),
-                ("BOT-06", "ANP-06", "P0", ["RTC-046"], "Video suppressed or extreme fallback activated"),
+                ("BOT-03", "ANP-03", "P1", ["RTC-043"], "Video scales down visibly; controlled audio signal protected"),
+                ("BOT-04", "ANP-04", "P0", ["RTC-044"], "Audio prioritized, video reduced or explained by banner"),
+                ("BOT-06", "ANP-06", "P0", ["RTC-046"], "Video suppressed or extreme fallback activated; audio usable"),
             ]
 
             for bot_id, anp_key, prio, rtc_ids, expectation in anp_map:
                 if bot_id not in selected and not (bot_id == "BOT-01" and "BOT-07" in selected):
                     continue
                 prof = profiles.get(anp_key, {})
-                applied = await receiver.apply_network_profile(prof)
-                probe = await receiver.shaper.measure_link_probe() if receiver.shaper else {"probe_mode": "cdp"}
+                await receiver.apply_network_profile(prof)
+                probe = await receiver.shaper.measure_link_probe(count=12) if receiver.shaper else {"probe_mode": "cdp", "verified_effective": False}
                 await asyncio.sleep(settle_s)
                 notice = await receiver.detect_audio_only_notice()
                 if bot_id == "BOT-01":
                     notice_under_strong = bool(notice.get("hasBanner"))
 
                 policy_sup = (bot_id == "BOT-06") and bool(notice.get("hasBanner"))
+                host_res = capture_host_resources()
                 res = await verify_pair_media(
                     sender, receiver, wait_s=sample_s,
                     check_video=True, check_audio=True,
                     policy_suppressed_video=policy_sup,
+                    sfu_metrics=sfu_metrics,
+                    net_probe=probe,
+                    require_net_probe=bool(receiver.shaper and receiver.shaper.use_netem),
+                    host_resources=host_res,
                 )
                 m = res["metrics"]
                 if bot_id == "BOT-01" and m["rx_width"] > 0:
@@ -122,31 +190,36 @@ class ANPNetworkProfilesScenario(BaseScenario):
 
                 audio_ok = res["audio"]["status"] == "PASS"
                 video_ok = res["video"]["status"] in ("PASS", "POLICY_SUPPRESSED")
-                if bot_id == "BOT-01":
-                    passed = audio_ok and video_ok and (not notice_under_strong)
-                elif bot_id == "BOT-02":
-                    passed = audio_ok and video_ok and (not bool(notice.get("hasBanner")))
-                elif bot_id == "BOT-03":
-                    scaled_ok = (baseline_width == 0) or (m["rx_width"] <= baseline_width)
-                    passed = audio_ok and scaled_ok
-                elif bot_id == "BOT-04":
-                    passed = audio_ok
-                else:  # BOT-06 Extreme
-                    passed = audio_ok or bool(notice.get("hasBanner"))
+                scaled_ok = (baseline_width == 0) or (m["rx_width"] <= baseline_width)
+
+                net_ok = (not (receiver.shaper and receiver.shaper.use_netem)) or bool(probe.get("verified_effective"))
+                passed = net_ok and evaluate_anp_profile_verdict(
+                    bot_id,
+                    audio_ok=audio_ok,
+                    video_ok=video_ok,
+                    scaled_ok=scaled_ok,
+                    banner_shown=bool(notice.get("hasBanner")),
+                    policy_suppressed=policy_sup,
+                )
 
                 if bot_id in selected:
+                    st = "PASS" if passed else ("FAIL" if not net_ok else res.get("attributed_status", "FAIL"))
+                    fc = "NONE" if passed else ("NETWORK_SIMULATION_ERROR" if not net_ok else res.get("failure_class", "APP_DEFECT"))
                     detail = (
                         f"Audio={res['audio']['classification']}(rms={res['audio']['measurements'].get('maxRms')}), "
                         f"Video={res['video']['status']}({m['rx_width']}x{m['rx_height']}, mad={res['video']['measurements'].get('frameMad')}), "
-                        f"Banner={notice.get('hasBanner')}, ProbeRtt={probe.get('avg_rtt_ms')}ms | {expectation}"
+                        f"Banner={notice.get('hasBanner')}, ProbeRtt={probe.get('avg_rtt_ms')}ms(loss={probe.get('loss_pct')}%, ver={probe.get('verified_effective')}) "
+                        f"| {res['diag_summary']} | {expectation}"
                     )
-                    st = "PASS" if passed else "FAIL"
                     bot_results.append({
                         "bot_id": bot_id, "rtc_ids": rtc_ids, "profile": f"{anp_key} ({prof.get('name', '')})",
-                        "priority": prio, "status": st, "mode": shaping_mode, "probe": probe, "detail": detail,
+                        "priority": prio, "status": st, "failure_class": fc, "mode": shaping_mode, "probe": probe, "detail": detail,
                     })
-                    checks.append(make_check(bot_id, f"{anp_key} ({prof.get('name', '')})", st, detail, rtc_ids=rtc_ids))
-                    log_cb(f"[{bot_id}] -> {st}: {detail}")
+                    checks.append(make_check(
+                        bot_id, f"{anp_key} ({prof.get('name', '')})", st, detail,
+                        rtc_ids=rtc_ids, failure_class=fc, diagnostics=res["diagnostics"],
+                    ))
+                    log_cb(f"[{bot_id}] -> {st} ({fc}): {detail}")
                 if bot_id == "BOT-04":
                     await receiver.screenshot(report_dir / "screenshots" / "bot04_anp04_poor.png")
 
@@ -154,7 +227,7 @@ class ANPNetworkProfilesScenario(BaseScenario):
             if "BOT-07" in selected or "BOT-08" in selected:
                 poor_prof = profiles.get("ANP-06") or profiles.get("ANP-04", {})
                 await receiver.apply_network_profile(poor_prof)
-                notice_poor = {}
+                notice_poor: Dict[str, Any] = {}
                 deadline = time.monotonic() + 18.0
                 while True:
                     notice_poor = await receiver.detect_audio_only_notice()
@@ -210,27 +283,41 @@ class ANPNetworkProfilesScenario(BaseScenario):
                     det = (
                         f"bannerShown={banner_shown}, dismissed={dismissed}, hid={hid}, "
                         f"resetToNormal={reset_ok}({reset_elapsed:.1f}s), reappeared={reappeared}, "
-                        f"restoreClicked={restored_clicked}, vid={r8['video']['status']}, aud={r8['audio']['classification']}"
+                        f"restoreClicked={restored_clicked}, vid={r8['video']['status']}, aud={r8['audio']['classification']} "
+                        f"| {r8.get('diag_summary', '')}"
                     )
-                    st = "PASS" if b8_ok else "FAIL"
-                    bot_results.append({"bot_id": "BOT-08", "rtc_ids": ["RTC-048", "RTC-064", "RTC-066", "RTC-067"], "profile": "Dismiss/Reset/Restore", "priority": "P1", "status": st, "mode": shaping_mode, "recovery_s": r8["recovery_s"], "detail": det})
-                    checks.append(make_check("BOT-08", "Dismiss/Reset/Restore Video", st, det, rtc_ids=["RTC-048", "RTC-064", "RTC-066", "RTC-067"], recovery_s=r8["recovery_s"]))
-                    log_cb(f"[BOT-08] -> {st}: {det}")
+                    st = "PASS" if b8_ok else r8.get("attributed_status", "FAIL")
+                    fc = "NONE" if b8_ok else r8.get("failure_class", "APP_DEFECT")
+                    bot_results.append({"bot_id": "BOT-08", "rtc_ids": ["RTC-048", "RTC-064", "RTC-066", "RTC-067"], "profile": "Dismiss/Reset/Restore", "priority": "P1", "status": st, "failure_class": fc, "mode": shaping_mode, "recovery_s": r8["recovery_s"], "detail": det})
+                    checks.append(make_check(
+                        "BOT-08", "Dismiss/Reset/Restore Video", st, det,
+                        rtc_ids=["RTC-048", "RTC-064", "RTC-066", "RTC-067"],
+                        failure_class=fc, recovery_s=r8["recovery_s"],
+                        diagnostics=r8.get("diagnostics"), execution_scope="stateful",
+                    ))
+                    log_cb(f"[BOT-08] -> {st} ({fc}): {det}")
 
             await sender.clear_network_profile()
             await receiver.clear_network_profile()
             await asyncio.sleep(2.0)
 
-            # BOT-05: Independent outages
+            # BOT-05: Independent outages with verified clean link before each outage
             if "BOT-05" in selected:
                 default_durs = [5, 10, 15] if quick else list((profiles.get("ANP-05") or {}).get("outage_durations") or [5, 10, 15, 20])
                 durations = parse_outage_durations(options, default_durs)
                 b5_all_pass = True
 
                 for d_sec in durations:
-                    await sender.clear_network_profile()
-                    await receiver.clear_network_profile()
-                    await asyncio.sleep(2.5)
+                    clean_s = await sender.shaper.clear_shaping(verify=True) if sender.shaper else {"clean": True}
+                    clean_r = await receiver.shaper.clear_shaping(verify=True) if receiver.shaper else {"clean": True}
+                    if not (clean_s and clean_s.get("clean", True) and clean_r and clean_r.get("clean", True)):
+                        b5_all_pass = False
+                        checks.append(make_check(
+                            f"BOT-05-{d_sec}S", f"Outage Recovery ({d_sec}s)",
+                            "FAIL", f"Link not clean before outage: s={clean_s}, r={clean_r}",
+                            rtc_ids=["RTC-045"], failure_class="NETWORK_SIMULATION_ERROR",
+                        ))
+                        continue
 
                     sender_mode = sender.shaper.mode if sender.shaper else "cdp_fallback"
                     log_cb(f"[BOT-05] Executing {d_sec}s blackout ({sender_mode})...")
@@ -248,8 +335,10 @@ class ANPNetworkProfilesScenario(BaseScenario):
                         b5_all_pass = False
                         await receiver.screenshot(report_dir / "screenshots" / f"bot05_fail_{d_sec}s.png")
 
+                    st = "PASS" if out_ok else rec.get("attributed_status", "FAIL")
+                    fc = "NONE" if out_ok else rec.get("failure_class", "APP_DEFECT")
                     outage_results.append({
-                        "duration_s": d_sec, "status": "PASS" if out_ok else "FAIL", "drop_mode": drop_mode,
+                        "duration_s": d_sec, "status": st, "failure_class": fc, "drop_mode": drop_mode,
                         "signaling_ok": sig_ok, "producer_ok": prod_ok,
                         "rx_packets_delta": rec["metrics"]["rx_audio_delta"],
                         "rx_video_delta": rec["metrics"]["rx_video_delta"],
@@ -261,11 +350,12 @@ class ANPNetworkProfilesScenario(BaseScenario):
                     rtc_ref = {5: "RTC-027", 10: "RTC-028", 15: "RTC-029", 20: "RTC-030", 30: "RTC-031"}.get(d_sec, "RTC-045")
                     checks.append(make_check(
                         f"BOT-05-{d_sec}S", f"Outage Recovery ({d_sec}s)",
-                        "PASS" if out_ok else "FAIL",
-                        f"mode={drop_mode}, sig={sig_ok}, prod={prod_ok}, vid={rec['video']['status']}, aud={rec['audio']['classification']}, dupes={dupes}",
-                        rtc_ids=[rtc_ref], recovery_s=rec["recovery_s"],
+                        st,
+                        f"mode={drop_mode}, sig={sig_ok}, prod={prod_ok}, vid={rec['video']['status']}, aud={rec['audio']['classification']}, dupes={dupes} | {rec.get('diag_summary', '')}",
+                        rtc_ids=[rtc_ref], failure_class=fc, recovery_s=rec["recovery_s"],
+                        diagnostics=rec.get("diagnostics"),
                     ))
-                    log_cb(f"[BOT-05] {d_sec}s -> {'PASS' if out_ok else 'FAIL'} (rec={rec['recovery_s']}s, mode={drop_mode}, sig={sig_ok}, vid={rec['video']['status']}, aud={rec['audio']['classification']}, dupes={dupes})")
+                    log_cb(f"[BOT-05] {d_sec}s -> {st} ({fc}, rec={rec['recovery_s']}s, mode={drop_mode}, sig={sig_ok}, vid={rec['video']['status']}, aud={rec['audio']['classification']}, dupes={dupes})")
 
                 bot_results.append({
                     "bot_id": "BOT-05", "rtc_ids": ["RTC-045"], "profile": "ANP-05 (Intermittent)",
@@ -275,11 +365,13 @@ class ANPNetworkProfilesScenario(BaseScenario):
 
             sfu_metrics = await fetch_sfu_metrics(config, room_id)
 
-        any_fail = any(c["status"] == "FAIL" for c in checks)
+        any_fail = any(c["status"] in ("FAIL", "INCONCLUSIVE") for c in checks)
         status = "FAIL" if any_fail else "PASS"
         return {
             "status": status,
             "room_id": room_id,
+            "room_isolation_mode": iso_mode,
+            "browser_version": browser_version,
             "shaping_mode": shaping_mode,
             "checks": checks,
             "bot_results": bot_results,

@@ -15,8 +15,10 @@ from core.sfu_metrics import fetch_sfu_metrics
 from scenarios.base import (
     BaseScenario,
     LogCallback,
+    establish_healthy_baseline,
+    make_blocked_dependent_check,
     make_check,
-    verify_pair_media,
+    resolve_isolated_room,
     wait_for_media_recovery,
 )
 
@@ -51,14 +53,13 @@ class HF002VideoRecoveryScenario(BaseScenario):
             }
 
         quick = bool(options.get("quick_mode", False))
-        room_id = options.get("room") or config.room or f"playwright-hf002-{uuid.uuid4().hex[:6]}"
-        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
-            room_id = f"playwright-hf002-{uuid.uuid4().hex[:6]}"
+        room_id, iso_mode = resolve_isolated_room(config, options, "hf002")
 
         sample_s = 2.0 if quick else 3.2
         run_tag = uuid.uuid4().hex[:4]
         checks: List[Dict[str, Any]] = []
         rows: List[Dict[str, Any]] = []
+        browser_version = "unknown"
 
         def record(
             cid: str,
@@ -69,13 +70,20 @@ class HF002VideoRecoveryScenario(BaseScenario):
             rtc_ids: List[str],
             recovery_s: float | None = None,
             status_override: str | None = None,
+            failure_class: str | None = None,
+            diagnostics: Dict[str, Any] | None = None,
+            execution_scope: str = "independent",
         ) -> None:
             st = status_override or ("PASS" if passed else "FAIL")
             rows.append({"id": cid, "rtc_ids": rtc_ids, "test": test_name, "status": st, "recovery_s": recovery_s, "detail": detail})
-            checks.append(make_check(cid, test_name, st, detail, rtc_ids=rtc_ids, recovery_s=recovery_s))
+            checks.append(make_check(
+                cid, test_name, st, detail, rtc_ids=rtc_ids, recovery_s=recovery_s,
+                failure_class=failure_class, diagnostics=diagnostics, execution_scope=execution_scope,
+            ))
             log_cb(f"[HF002.4] {cid} {test_name} -> {st}: {detail}")
 
         async with BrowserHarness(config, use_netem=True) as harness:
+            browser_version = harness.browser_version
             sender = await harness.create_participant(f"HF002 Sender {run_tag}", shaped=True, media_profile_index=0)
             receiver = await harness.create_participant(f"HF002 Receiver {run_tag}", shaped=True, media_profile_index=1)
             shaping_mode = receiver.shaper.mode if receiver.shaper else "cdp_fallback"
@@ -87,17 +95,49 @@ class HF002VideoRecoveryScenario(BaseScenario):
             await receiver.set_muted(False)
             await sender.set_camera(True)
             await receiver.set_camera(True)
-            await asyncio.sleep(3.0)
-
-            # 1. Baseline remote video + audio (distinct Y4M & RGB source match)
-            b1 = await verify_pair_media(sender, receiver, wait_s=sample_s)
-            record(
-                "HF002-01", "Baseline remote video & audio", b1["ok"],
-                f"vid={b1['video']['status']}({b1['video']['failure_reason']}, mad={b1['video']['measurements'].get('frameMad')}, rvfc={b1['video']['measurements'].get('rvfcCount')}, rgb={b1['video']['measurements'].get('avgRgb')}) aud={b1['audio']['classification']}",
-                rtc_ids=["RTC-001", "RTC-016"],
-            )
-            await receiver.screenshot(report_dir / "screenshots" / "hf002_baseline.png")
+            await asyncio.sleep(2.5)
             sfu_metrics = await fetch_sfu_metrics(config, room_id)
+
+            # 1. Mandatory baseline gate with full QA-02 attribution
+            base_ok, base_chk, _ = await establish_healthy_baseline(
+                sender, receiver,
+                check_id="HF002-01", name="Baseline remote video & audio",
+                log_cb=log_cb, report_dir=report_dir,
+                timeout_s=12.0, poll_wait_s=sample_s,
+                rtc_ids=["RTC-001", "RTC-016"], sfu_metrics=sfu_metrics,
+            )
+            checks.append(base_chk)
+            rows.append({"id": "HF002-01", "rtc_ids": ["RTC-001", "RTC-016"], "test": "Baseline remote video & audio", "status": base_chk["status"], "recovery_s": base_chk["recovery_s"], "detail": base_chk["detail"]})
+            await receiver.screenshot(report_dir / "screenshots" / "hf002_baseline.png")
+
+            if not base_ok:
+                for cid, nm in (
+                    ("HF002-02", "Mid-call stall recovery (3s)"),
+                    ("HF002-03", "5-second blackout recovery"),
+                    ("HF002-04", "15s blackout recovery"),
+                    ("HF002-05", "30s blackout recovery"),
+                    ("HF002-06", "Camera OFF -> ON"),
+                    ("HF002-08", "Tab/app resume"),
+                    ("HF002-09", "Screen share transition"),
+                    ("HF002-10", "Bandwidth recovery (Poor -> Strong)"),
+                    ("HF002-11", "Audio interoperability (BOT-11)"),
+                    ("HF002-12", "Mute/unmute (BOT-09)"),
+                    ("HF002-13", "Join/leave regression (BOT-10)"),
+                    ("HF002-14", "Repeated recovery (PLI cap)"),
+                ):
+                    checks.append(make_blocked_dependent_check(cid, nm, base_chk))
+                record("HF002-07", "Camera switch (front/back)", True, "Physical multi-camera device required", rtc_ids=["RTC-020", "RTC-021"], status_override="PENDING HUMAN DEVICE TEST")
+                return {
+                    "status": base_chk["status"],
+                    "room_id": room_id,
+                    "room_isolation_mode": iso_mode,
+                    "browser_version": browser_version,
+                    "shaping_mode": shaping_mode,
+                    "checks": checks,
+                    "rows": rows,
+                    "sfu_metrics": sfu_metrics,
+                    "summary": f"HF002.4 stopped at baseline gate ({base_chk['failure_class']}) in `{room_id}`.",
+                }
 
             # 2. Mid-call stall recovery (3s drop)
             d_mode = await receiver.simulate_network_drop(3.0)
@@ -242,14 +282,16 @@ class HF002VideoRecoveryScenario(BaseScenario):
             record(
                 "HF002-14", f"Repeated recovery ({cycles} cycles + PLI cap)", ok14,
                 f"wsRecoveryEvents={len(ws_ev)} (bounded={bounded}), cycles=[{', '.join(cycle_notes)}]",
-                rtc_ids=["RTC-033", "RTC-092"],
+                rtc_ids=["RTC-033", "RTC-092"], execution_scope="stateful",
             )
 
-        any_fail = any(c["status"] == "FAIL" for c in checks)
+        any_fail = any(c["status"] in ("FAIL", "INCONCLUSIVE") for c in checks)
         status = "FAIL" if any_fail else "PASS (PENDING HUMAN DEVICE TEST)"
         return {
             "status": status,
             "room_id": room_id,
+            "room_isolation_mode": iso_mode,
+            "browser_version": browser_version,
             "shaping_mode": shaping_mode,
             "checks": checks,
             "rows": rows,

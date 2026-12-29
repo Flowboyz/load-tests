@@ -16,8 +16,12 @@ from core.sfu_metrics import fetch_sfu_metrics
 from scenarios.base import (
     BaseScenario,
     LogCallback,
+    aggregate_repetition_flakiness,
+    establish_healthy_baseline,
+    make_blocked_dependent_check,
     make_check,
     parse_outage_durations,
+    resolve_isolated_room,
     verify_pair_media,
     wait_for_media_recovery,
 )
@@ -74,15 +78,14 @@ class HF0025EscapedDefectsScenario(BaseScenario):
         outage_durs = parse_outage_durations(options, [8] if quick else [15])
         e06_dur = outage_durs[0]
 
-        room_id = options.get("room") or config.room or f"playwright-e25-{uuid.uuid4().hex[:6]}"
-        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
-            room_id = f"playwright-e25-{uuid.uuid4().hex[:6]}"
-
+        room_id, iso_mode = resolve_isolated_room(config, options, "e25")
         checks: List[Dict[str, Any]] = []
         shaping_mode = "cdp_fallback"
+        browser_version = "unknown"
         sfu_metrics: Dict[str, Any] = {"status": "not_queried"}
 
         async with BrowserHarness(config, use_netem=True) as harness:
+            browser_version = harness.browser_version
             for rep in range(1, reps + 1):
                 tag = uuid.uuid4().hex[:4]
                 rep_pfx = f"R{rep}-" if reps > 1 else ""
@@ -102,6 +105,25 @@ class HF0025EscapedDefectsScenario(BaseScenario):
 
                 if rep == 1:
                     sfu_metrics = await fetch_sfu_metrics(config, room_id)
+
+                base_ok, base_chk, _ = await establish_healthy_baseline(
+                    sender, receiver,
+                    check_id=f"{rep_pfx}E25-BASELINE",
+                    name="Clean Link & Healthy Media Baseline",
+                    log_cb=log_cb, report_dir=report_dir,
+                    timeout_s=12.0, poll_wait_s=2.0,
+                    rtc_ids=["RTC-001", "RTC-016"], sfu_metrics=sfu_metrics,
+                )
+                checks.append(base_chk)
+                if not base_ok:
+                    for eid in selected:
+                        checks.append(make_blocked_dependent_check(
+                            f"{rep_pfx}{eid}", f"{eid} (Blocked by Baseline)", base_chk,
+                            execution_scope="stateful" if eid == "E11" else "independent",
+                        ))
+                    await sender.context.close()
+                    await receiver.context.close()
+                    continue
 
                 # --- E02: Black-screen & frozen-frame recovery ---
                 if "E02" in selected:
@@ -264,6 +286,7 @@ class HF0025EscapedDefectsScenario(BaseScenario):
                         "PASS" if ok else "FAIL",
                         f"wsRecoveryEvents={ws_ev}(bounded={bounded}), cycles=[{', '.join(c_notes)}]",
                         rtc_ids=["RTC-033", "RTC-034", "RTC-092"], recovery_s=avg_r,
+                        execution_scope="stateful",
                     ))
                     log_cb(f"[HF002.5] {rep_pfx}E11 -> {'PASS' if ok else 'FAIL'} (cycles={cycles}, wsEv={ws_ev})")
 
@@ -299,10 +322,18 @@ class HF0025EscapedDefectsScenario(BaseScenario):
                 await sender.context.close()
                 await receiver.context.close()
 
-        any_fail = any(c["status"] == "FAIL" for c in checks)
+        if reps > 1:
+            flaky_chk = aggregate_repetition_flakiness(checks)
+            if flaky_chk:
+                checks.append(flaky_chk)
+                log_cb(f"[HF002.5] FLAKY DETECTED: {flaky_chk['detail']}")
+
+        any_fail = any(c["status"] in ("FAIL", "INCONCLUSIVE", "FLAKY") for c in checks)
         return {
             "status": "FAIL" if any_fail else "PASS",
             "room_id": room_id,
+            "room_isolation_mode": iso_mode,
+            "browser_version": browser_version,
             "shaping_mode": shaping_mode,
             "checks": checks,
             "sfu_metrics": sfu_metrics,

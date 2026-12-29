@@ -11,7 +11,8 @@ from typing import Any, Dict, List
 
 from core.config import BASE_DIR, TargetConfig
 from core.redactor import redact_obj, redact_text
-from core.release_gate import evaluate_release_gate, normalize_status
+from core.release_gate import evaluate_release_gate, normalize_failure_class, normalize_status
+from core.resource_monitor import get_qa_repo_version
 
 REPORTS_ROOT = BASE_DIR / "reports"
 
@@ -33,16 +34,19 @@ def _extract_canonical_checks(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     if isinstance(result.get("checks"), list) and result["checks"]:
         out = []
         for idx, c in enumerate(result["checks"], 1):
+            st_norm = normalize_status(c.get("status", ""))
             out.append({
                 "id": c.get("id") or f"CHK-{idx:02d}",
                 "rtc_ids": c.get("rtc_ids") or [],
                 "name": c.get("name") or c.get("test") or f"Check {idx}",
-                "status": normalize_status(c.get("status", "")),
-                "failure_class": c.get("failure_class") or ("NONE" if normalize_status(c.get("status", "")) in ("PASS", "QUICK_SMOKE_PASS") else "APP_DEFECT"),
+                "status": st_norm,
+                "failure_class": normalize_failure_class(c.get("failure_class"), st_norm),
+                "execution_scope": c.get("execution_scope") or "independent",
                 "recovery_s": c.get("recovery_s"),
                 "expected": c.get("expected") or "",
                 "actual": c.get("actual") or "",
                 "detail": c.get("detail") or "",
+                "diagnostics": c.get("diagnostics"),
             })
         return out
 
@@ -166,6 +170,8 @@ def _build_markdown(record: Dict[str, Any]) -> str:
         f"| **Timestamp** | `{record['timestamp']}` |",
         f"| **Executed By** | {record['executed_by']} |",
         f"| **Deployed Commit SHA** | {sha_disp} |",
+        f"| **Room Isolation Mode** | `{record.get('room_isolation_mode', 'unspecified')}` |",
+        f"| **QA Repo SHA / Browser** | `{record['qa_tooling'].get('qa_git_sha', 'unknown')}` (dirty=`{record['qa_tooling'].get('qa_git_dirty')}`) / Chromium `{record['qa_tooling'].get('browser_version', 'unknown')}` |",
         f"| **Network Shaping Mode** | `{record['shaping_mode']}` |",
         f"| **SFU Metrics Status** | `{record['sfu_metrics'].get('status', 'not_queried')}` |",
         f"| **Average / Max Recovery (s)** | `{record['avg_recovery_s']}` / `{record['max_recovery_s']}` |",
@@ -175,11 +181,33 @@ def _build_markdown(record: Dict[str, Any]) -> str:
         f"- **TOTAL:** {cnt['total']}",
         f"- **PASS:** {cnt['pass']}",
         f"- **FAIL:** {cnt['fail']}",
+        f"- **INCONCLUSIVE:** {cnt.get('inconclusive', 0)}",
+        f"- **FLAKY:** {cnt.get('flaky', 0)}",
         f"- **BLOCKED:** {cnt['blocked']}",
         f"- **SKIPPED:** {cnt['skipped']}",
         f"- **PENDING HUMAN DEVICE TEST:** {cnt['pending_human']}",
         "",
     ]
+
+    fc_bd = cnt.get("failure_class_breakdown") or {}
+    if fc_bd:
+        lines.extend(["### Failure Classification Breakdown", ""])
+        for k, v in fc_bd.items():
+            lines.append(f"- `{k}`: {v}")
+        lines.append("")
+
+    hr_s = record.get("host_resources_start") or {}
+    hr_e = record.get("host_resources_end") or {}
+    if hr_s or hr_e:
+        lines.extend([
+            "### Host Resource Snapshot (QA-09)",
+            "",
+            "| Phase | CPU % | Load 1m | Mem Avail (MB) | Chromium Procs (RSS MB) | netns | Xvfb | Infra Healthy |",
+            "|---|---|---|---|---|---|---|---|",
+            f"| Start | {hr_s.get('cpu_util_pct')} | {hr_s.get('load_avg_1m')} | {hr_s.get('mem_available_mb')} | {hr_s.get('chromium_proc_count')} ({hr_s.get('chromium_rss_mb')}) | {hr_s.get('netns_count')} | {hr_s.get('xvfb_count')} | `{hr_s.get('infra_healthy')}` |",
+            f"| End | {hr_e.get('cpu_util_pct')} | {hr_e.get('load_avg_1m')} | {hr_e.get('mem_available_mb')} | {hr_e.get('chromium_proc_count')} ({hr_e.get('chromium_rss_mb')}) | {hr_e.get('netns_count')} | {hr_e.get('xvfb_count')} | `{hr_e.get('infra_healthy')}` |",
+            "",
+        ])
 
     if record["blocking_reasons"]:
         lines.extend(["### Gate Blocking Reasons", ""])
@@ -190,15 +218,16 @@ def _build_markdown(record: Dict[str, Any]) -> str:
     lines.extend([
         "## 3. Detailed Test Checks",
         "",
-        "| ID | RTC Ref | Check | Status | Class | Recovery (s) | Details |",
-        "|---|---|---|---|---|---|---|",
+        "| ID | Scope | RTC Ref | Check | Status | Class | Recovery (s) | Details |",
+        "|---|---|---|---|---|---|---|---|",
     ])
     for c in record["checks"]:
         rtc_str = ", ".join(c.get("rtc_ids") or []) or "—"
         rec_s = f"{c['recovery_s']:.2f}" if isinstance(c.get("recovery_s"), (int, float)) else "—"
         detail_safe = str(c.get("detail") or "").replace("|", "\\|").replace("\n", " ")
+        scope = c.get("execution_scope") or "independent"
         lines.append(
-            f"| `{c['id']}` | {rtc_str} | {c['name']} | **{c['status']}** | `{c['failure_class']}` | {rec_s} | {detail_safe} |"
+            f"| `{c['id']}` | `{scope}` | {rtc_str} | {c['name']} | **{c['status']}** | `{c['failure_class']}` | {rec_s} | {detail_safe} |"
         )
 
     outages = (record.get("raw_result") or {}).get("outage_results") or []
@@ -234,11 +263,13 @@ def _build_markdown(record: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _reconcile_md_and_counts(md_text: str, counts: Dict[str, int]) -> bool:
+def _reconcile_md_and_counts(md_text: str, counts: Dict[str, Any]) -> bool:
     expected = {
         "TOTAL": counts["total"],
         "PASS": counts["pass"],
         "FAIL": counts["fail"],
+        "INCONCLUSIVE": counts.get("inconclusive", 0),
+        "FLAKY": counts.get("flaky", 0),
         "BLOCKED": counts["blocked"],
         "SKIPPED": counts["skipped"],
         "PENDING HUMAN DEVICE TEST": counts["pending_human"],
@@ -260,6 +291,8 @@ def write_report(
     execution_id: str | None = None,
     quick_mode: bool = False,
     build_verification: Dict[str, Any] | None = None,
+    host_resources_start: Dict[str, Any] | None = None,
+    host_resources_end: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Generates reconciled report.md, results.json, execution_manifest.json, and coverage_matrix.json."""
     secrets = _secret_list(config)
@@ -273,6 +306,7 @@ def write_report(
         "source": "unverified_dashboard_input",
         "note": "Build verifier was not executed for this run.",
     }
+    qa_tooling = get_qa_repo_version(browser_version=redacted_result.get("browser_version"))
     screenshots = _collect_screenshots(run_dir)
     checks = _extract_canonical_checks(redacted_result)
     rec_vals = [float(c["recovery_s"]) for c in checks if isinstance(c.get("recovery_s"), (int, float))]
@@ -286,8 +320,10 @@ def write_report(
         sfu_metrics=redacted_result.get("sfu_metrics"),
         screenshots=screenshots,
         reconciliation_ok=True,
+        host_resources=host_resources_end or host_resources_start,
     )
     coverage = _build_coverage_matrix(checks)
+    resolved_sha = b_info.get("verified_commit_sha") or b_info.get("dashboard_reported_sha") or ""
 
     record = {
         "execution_id": exec_id,
@@ -299,9 +335,14 @@ def write_report(
         "frontend_url": config.frontend_url,
         "api_url": config.api_url,
         "room_id": redacted_result.get("room_id", config.room),
+        "room_isolation_mode": redacted_result.get("room_isolation_mode", "configured_shared_room"),
         "executed_by": config.executed_by,
         "shaping_mode": redacted_result.get("shaping_mode", "unknown"),
         "build_verification": redact_obj(b_info, extra_secrets=secrets),
+        "qa_tooling": qa_tooling,
+        "host_resources_start": host_resources_start,
+        "host_resources_end": host_resources_end,
+        "anp_profiles_snapshot": config.anp_profiles,
         "sfu_metrics": redacted_result.get("sfu_metrics") or {"status": "not_queried"},
         "counts": gate["counts"],
         "status": gate["suite_status"],
@@ -331,13 +372,21 @@ def write_report(
         **redacted_result,
         "execution_id": exec_id,
         "execution_mode": record["execution_mode"],
+        "room_isolation_mode": record["room_isolation_mode"],
         "status": record["status"],
+        "canonical_status": record["status"],
         "release_readiness": record["release_readiness"],
         "blocking_reasons": record["blocking_reasons"],
         "counts": record["counts"],
+        "failure_class_breakdown": record["counts"].get("failure_class_breakdown", {}),
         "avg_recovery_s": avg_rec,
         "max_recovery_s": max_rec,
+        "build_sha": resolved_sha,
+        "build_verified": bool(b_info.get("verified")),
         "build_verification": record["build_verification"],
+        "qa_tooling": qa_tooling,
+        "host_resources_start": host_resources_start,
+        "host_resources_end": host_resources_end,
         "checks": checks,
         "screenshots": screenshots,
         "reconciliation_ok": reconciliation_ok,
@@ -354,10 +403,19 @@ def write_report(
         "timestamp": record["timestamp"],
         "env": config.env,
         "room_id": record["room_id"],
+        "room_isolation_mode": record["room_isolation_mode"],
+        "build_sha": resolved_sha,
+        "build_verified": bool(b_info.get("verified")),
         "build_verification": record["build_verification"],
+        "qa_tooling": qa_tooling,
+        "host_resources_start": host_resources_start,
+        "host_resources_end": host_resources_end,
+        "anp_profiles_snapshot": config.anp_profiles,
         "status": record["status"],
+        "canonical_status": record["status"],
         "release_readiness": record["release_readiness"],
         "counts": record["counts"],
+        "failure_class_breakdown": record["counts"].get("failure_class_breakdown", {}),
         "avg_recovery_s": avg_rec,
         "max_recovery_s": max_rec,
         "reconciliation_ok": reconciliation_ok,

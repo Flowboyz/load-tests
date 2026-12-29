@@ -13,6 +13,7 @@ from core.config import load_config
 from core.health import preflight_check
 from core.redactor import redact_text
 from core.report_builder import create_run_dir, write_report
+from core.resource_monitor import capture_host_resources
 from scenarios import get_scenario, list_scenarios
 
 
@@ -87,7 +88,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     log_cb(f"Starting '{scenario.name}' [{'QUICK SMOKE' if quick_mode else 'FULL REGRESSION'}] against env={cfg.env}")
     build_info = asyncio.run(verify_deployed_build(cfg))
+    host_start = capture_host_resources()
     result = asyncio.run(scenario.run(cfg, options, log_cb, run_dir))
+    host_end = capture_host_resources()
     meta = write_report(
         run_dir,
         cfg,
@@ -96,6 +99,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         result,
         quick_mode=quick_mode,
         build_verification=build_info,
+        host_resources_start=host_start,
+        host_resources_end=host_end,
     )
     log_cb(f"Status:            {meta['status']}")
     log_cb(f"Release Readiness: {meta['release_readiness']}")

@@ -20,6 +20,7 @@ from playwright.async_api import async_playwright
 from core.config import BASE_DIR
 from core.fault_injection import assert_non_production_target, build_fixture_html
 from core.media_verifier import (
+    classify_media_failure,
     evaluate_mandatory_evidence,
     evaluate_notification_consistency,
     evaluate_roster_integrity,
@@ -27,6 +28,8 @@ from core.media_verifier import (
     verify_remote_audio_signal,
     verify_remote_video_rendering,
 )
+from scenarios.anp_network_profiles import evaluate_anp_profile_verdict
+from scenarios.base import make_blocked_dependent_check, make_check
 
 DOCS_REPORT_PATH = BASE_DIR / "docs" / "NEGATIVE_CONTROL_VALIDATION_REPORT.md"
 JSON_REPORT_PATH = BASE_DIR / "reports" / "negative_controls_latest.json"
@@ -304,6 +307,115 @@ async def run_all_controls() -> Dict[str, Any]:
                 "evidence": {"off": v_off, "suppressed": v_sup},
             })
             await ctx.close()
+
+            # NC-09: Deliberately black video (real rendered black canvas -> BLACK_SCREEN_DETECTED / APP_DEFECT)
+            ctx, page = await _open_fixture(browser, "black_video")
+            v_blk = await verify_remote_video_rendering(
+                page,
+                self_name="Receiver Beta",
+                expected_sender_name="Sender Alpha",
+                expected_rgb=p0["rgb"],
+                sample_s=0.8,
+                frames_decoded_delta=20,
+            )
+            st9, fc9 = classify_media_failure(
+                {
+                    "sender": {"camera_requested": True, "camera_click_succeeded": True, "video_producer_created": True, "video_packets_sent": 40},
+                    "receiver": {"video_packets_received": 40, "video_frames_decoded": 20, "video_element_attached": True, "video_element_visible": True, "frame_mad": v_blk["measurements"].get("frameMad")},
+                },
+                v_blk,
+                {"status": "PASS"},
+            )
+            nc9_ok = v_blk["status"] == "FAIL" and v_blk["failure_reason"] == "BLACK_SCREEN_DETECTED" and st9 == "FAIL" and fc9 == "APP_DEFECT"
+            results.append({
+                "id": "NC-09",
+                "type": "negative_control",
+                "fault": "Deliberately black video frames rendered while packets arrive",
+                "expected": "FAIL / APP_DEFECT (BLACK_SCREEN_DETECTED)",
+                "actual": f"{st9} / {fc9} ({v_blk['failure_reason']})",
+                "detected": nc9_ok,
+                "evidence": v_blk["measurements"],
+            })
+            await ctx.close()
+
+            # NC-10: Deliberately unavailable test camera -> TEST_HARNESS_ERROR (not APP_DEFECT)
+            st10, fc10 = classify_media_failure(
+                {
+                    "sender": {"camera_requested": False, "camera_click_succeeded": False, "video_producer_created": False, "video_packets_sent": 0},
+                    "receiver": {"video_packets_received": 0, "video_frames_decoded": 0, "video_element_attached": False},
+                },
+                {"status": "FAIL", "failure_reason": "REMOTE_VIDEO_MISSING"},
+                {"status": "PASS"},
+            )
+            nc10_ok = st10 == "FAIL" and fc10 == "TEST_HARNESS_ERROR"
+            results.append({
+                "id": "NC-10",
+                "type": "negative_control",
+                "fault": "Unavailable test camera / click failed on sender",
+                "expected": "FAIL / TEST_HARNESS_ERROR",
+                "actual": f"{st10} / {fc10}",
+                "detected": nc10_ok,
+                "evidence": {"status": st10, "failure_class": fc10},
+            })
+
+            # NC-11: Deliberately unverified NetEm probe -> NETWORK_SIMULATION_ERROR (not APP_DEFECT)
+            st11, fc11 = classify_media_failure(
+                {
+                    "sender": {"camera_requested": True, "camera_click_succeeded": True, "video_producer_created": True, "video_packets_sent": 30},
+                    "receiver": {"video_packets_received": 30, "video_frames_decoded": 15, "video_element_attached": True},
+                },
+                {"status": "FAIL", "failure_reason": "FROZEN_VIDEO_DETECTED"},
+                {"status": "PASS"},
+                net_probe={"verified_effective": False, "avg_rtt_ms": 2.0, "expected_rtt_ms": 320.0},
+                require_net_probe=True,
+            )
+            nc11_ok = st11 == "FAIL" and fc11 == "NETWORK_SIMULATION_ERROR"
+            results.append({
+                "id": "NC-11",
+                "type": "negative_control",
+                "fault": "Requested NetEm profile did not take effect (unverified probe)",
+                "expected": "FAIL / NETWORK_SIMULATION_ERROR",
+                "actual": f"{st11} / {fc11}",
+                "detected": nc11_ok,
+                "evidence": {"status": st11, "failure_class": fc11},
+            })
+
+            # NC-12: Attached visible <video> with missing pixel measurement (frame_mad=None) -> INCONCLUSIVE
+            st12, fc12 = classify_media_failure(
+                {
+                    "sender": {"camera_requested": True, "camera_click_succeeded": True, "video_producer_created": True, "video_packets_sent": 30},
+                    "receiver": {"video_packets_received": 30, "video_frames_decoded": 15, "video_element_attached": True, "video_element_visible": True, "frame_mad": None},
+                },
+                {"status": "FAIL", "failure_reason": "FROZEN_VIDEO_DETECTED"},
+                {"status": "PASS"},
+            )
+            nc12_ok = st12 == "INCONCLUSIVE" and fc12 == "INCONCLUSIVE"
+            results.append({
+                "id": "NC-12",
+                "type": "negative_control",
+                "fault": "Visible <video> element attached but pixel motion measurement unavailable (mad=None)",
+                "expected": "INCONCLUSIVE / INCONCLUSIVE",
+                "actual": f"{st12} / {fc12}",
+                "detected": nc12_ok,
+                "evidence": {"status": st12, "failure_class": fc12},
+            })
+
+            # PC-03: QA-04 BOT-03 acceptance regression + QA-01 BLOCKED_DEPENDENCY check
+            b3_bad = evaluate_anp_profile_verdict("BOT-03", audio_ok=True, video_ok=False, scaled_ok=True, banner_shown=False)
+            b3_good = evaluate_anp_profile_verdict("BOT-03", audio_ok=True, video_ok=True, scaled_ok=True, banner_shown=False)
+            b6_dead_audio = evaluate_anp_profile_verdict("BOT-06", audio_ok=False, video_ok=False, scaled_ok=True, banner_shown=True, policy_suppressed=True)
+            base_fail_chk = make_check("ANP-BASELINE", "Baseline", "FAIL", "broken", failure_class="APP_DEFECT")
+            blk_chk = make_blocked_dependent_check("BOT-01", "ANP-01", base_fail_chk)
+            pc3_ok = (b3_bad is False) and (b3_good is True) and (b6_dead_audio is False) and blk_chk["status"] == "BLOCKED" and blk_chk["failure_class"] == "BLOCKED_DEPENDENCY"
+            results.append({
+                "id": "PC-03",
+                "type": "positive_control",
+                "fault": "Regression guard: BOT-03 rejects Video=FAIL, BOT-06 rejects dead audio, failed baseline emits BLOCKED_DEPENDENCY",
+                "expected": "b3_bad=False, b3_good=True, b6_dead_audio=False, blocked=BLOCKED_DEPENDENCY",
+                "actual": f"b3_bad={b3_bad}, b3_good={b3_good}, b6_dead_audio={b6_dead_audio}, blk={blk_chk['status']}/{blk_chk['failure_class']}",
+                "detected": pc3_ok,
+                "evidence": {"b3_bad": b3_bad, "b3_good": b3_good, "b6_dead_audio": b6_dead_audio, "blocked_check": blk_chk},
+            })
         finally:
             await browser.close()
 

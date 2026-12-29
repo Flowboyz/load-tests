@@ -9,6 +9,7 @@ from scenarios.anp_network_profiles import ANPNetworkProfilesScenario
 from scenarios.base import BaseScenario
 from scenarios.customer_journeys import CustomerJourneysScenario
 from scenarios.cx_notifications_a11y import CXNotificationsA11yScenario
+from scenarios.harness_self_test import HarnessSelfTestScenario
 from scenarios.hf001_two_party_audio import HF001TwoPartyAudioScenario
 from scenarios.hf0025_escaped_defects import HF0025EscapedDefectsScenario
 from scenarios.hf002_video_recovery import HF002VideoRecoveryScenario
@@ -21,6 +22,7 @@ from scenarios.soak_test import SoakTestScenario
 from scenarios.video_and_screenshare import VideoAndScreenShareScenario
 
 SCENARIO_LIST: List[BaseScenario] = [
+    HarnessSelfTestScenario(),
     HF0025EscapedDefectsScenario(),
     HF001TwoPartyAudioScenario(),
     HF002VideoRecoveryScenario(),

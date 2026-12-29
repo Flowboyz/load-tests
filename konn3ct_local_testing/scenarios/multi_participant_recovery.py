@@ -13,7 +13,15 @@ from core.config import TargetConfig
 from core.health import preflight_check
 from core.media_verifier import evaluate_roster_integrity
 from core.sfu_metrics import fetch_sfu_metrics
-from scenarios.base import BaseScenario, LogCallback, make_check, measure_media_window
+from scenarios.base import (
+    BaseScenario,
+    LogCallback,
+    make_blocked_dependent_check,
+    make_check,
+    measure_media_window,
+    resolve_isolated_room,
+    wait_for_media_recovery,
+)
 
 
 class MultiParticipantRecoveryScenario(BaseScenario):
@@ -109,14 +117,14 @@ class MultiParticipantRecoveryScenario(BaseScenario):
 
         quick = bool(options.get("quick_mode", False))
         count = max(2, min(10, int(options.get("participant_count") or 3)))
-        room_id = options.get("room") or config.room or f"playwright-mp-{uuid.uuid4().hex[:6]}"
-        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
-            room_id = f"playwright-mp-{uuid.uuid4().hex[:6]}"
+        room_id, iso_mode = resolve_isolated_room(config, options, "mp")
         tag = uuid.uuid4().hex[:4]
         checks: List[Dict[str, Any]] = []
         shaping_mode = "cdp_fallback"
+        browser_version = "unknown"
 
         async with BrowserHarness(config, use_netem=True) as harness:
+            browser_version = harness.browser_version
             peers: List[BrowserParticipant] = []
             for i in range(count):
                 # Shape first 3 peers with netem to keep RAM/namespaces reasonable at N=10
@@ -138,12 +146,35 @@ class MultiParticipantRecoveryScenario(BaseScenario):
             # 1. Baseline all receivers see sender
             b1 = await self._verify_all_receivers(sender, receivers)
             det1 = "; ".join(f"{r['receiver']}:{'OK' if r['ok'] else 'FAIL(' + str(r['video_reason'] or r['audio']) + ')'}" for r in b1["receivers"])
-            checks.append(make_check(
+            mp1_chk = make_check(
                 "MP-01", f"Baseline {count}-Party Media Paths (All Receivers)",
                 "PASS" if b1["all_ok"] else "FAIL", det1,
                 rtc_ids=["RTC-003", "RTC-025"] if count >= 4 else ["RTC-001", "RTC-025"],
-            ))
+            )
+            checks.append(mp1_chk)
             await receivers[0].screenshot(report_dir / "screenshots" / "mp_baseline.png")
+
+            if not b1["all_ok"]:
+                await sender.screenshot(report_dir / "screenshots" / "mp_baseline_sender.png")
+                for cid, nm in (
+                    ("MP-02", "Sender Disconnect -> All Receivers Recover"),
+                    ("MP-03", "Receiver Disconnect -> Regains Remote Media"),
+                    ("MP-04", "Heterogeneous ANP"),
+                    ("MP-05", "Independent Camera Toggle Isolation"),
+                    ("MP-06", "Screen Share & Roster Uniqueness"),
+                ):
+                    checks.append(make_blocked_dependent_check(cid, nm, mp1_chk))
+                return {
+                    "status": "FAIL",
+                    "room_id": room_id,
+                    "room_isolation_mode": iso_mode,
+                    "browser_version": browser_version,
+                    "participant_count": count,
+                    "shaping_mode": shaping_mode,
+                    "checks": checks,
+                    "sfu_metrics": sfu_metrics,
+                    "summary": f"Multi-participant ({count}-peer) stopped at MP-01 baseline gate in `{room_id}`.",
+                }
 
             # 2. Sender disconnects while all receivers stay connected (RTC-035)
             await sender.simulate_network_drop(4.0 if quick else 8.0)
@@ -190,23 +221,28 @@ class MultiParticipantRecoveryScenario(BaseScenario):
                 rtc_ids=["RTC-024"],
             ))
 
-            # 6. Screen share + roster check
+            # 6. Screen share + actual remote rendering + post-stop camera + roster check (QA-05 fix)
             ss_ok = await sender.start_screen_share()
-            await asyncio.sleep(2.0)
-            await sender.stop_screen_share()
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(2.2)
+            ss_vid = await receivers[0].verify_remote_video(expected_sender_name=None, sample_s=1.4, static_scene_allowed=True)
+            ss_stop = await sender.stop_screen_share()
+            post_cam = await wait_for_media_recovery(sender, receivers[0], timeout_s=18.0, check_audio=False)
             rost = evaluate_roster_integrity(await receivers[0].get_participant_roster_check())
+            mp6_ok = ss_ok and ss_stop and ss_vid["status"] == "PASS" and post_cam["recovered"] and rost["status"] == "PASS"
             checks.append(make_check(
-                "MP-06", "Screen Share & Roster Uniqueness",
-                "PASS" if (ss_ok and rost["status"] == "PASS") else "FAIL",
-                f"share={ss_ok}, roster={rost['status']}({rost['detail']})",
-                rtc_ids=["RTC-004", "RTC-080", "RTC-081"],
+                "MP-06", "Screen Share Render, Return to Camera & Roster",
+                "PASS" if mp6_ok else "FAIL",
+                f"start={ss_ok}, remoteShare={ss_vid['status']}({ss_vid['failure_reason']}), stop={ss_stop}, postCam={post_cam['video']['status']}, roster={rost['status']}",
+                rtc_ids=["RTC-004", "RTC-080", "RTC-081"], recovery_s=post_cam["recovery_s"],
+                diagnostics=post_cam.get("diagnostics"),
             ))
 
-        any_fail = any(c["status"] == "FAIL" for c in checks)
+        any_fail = any(c["status"] in ("FAIL", "INCONCLUSIVE") for c in checks)
         return {
             "status": "FAIL" if any_fail else "PASS",
             "room_id": room_id,
+            "room_isolation_mode": iso_mode,
+            "browser_version": browser_version,
             "participant_count": count,
             "shaping_mode": shaping_mode,
             "checks": checks,

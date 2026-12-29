@@ -17,6 +17,7 @@ from scenarios.base import (
     LogCallback,
     make_check,
     parse_outage_durations,
+    resolve_isolated_room,
     verify_pair_media,
     wait_for_media_recovery,
 )
@@ -68,9 +69,7 @@ class HF001TwoPartyAudioScenario(BaseScenario):
                 "summary": f"Blocked during preflight: {err_msg}",
             }
 
-        room_id = options.get("room") or config.room or f"playwright-hf001-{uuid.uuid4().hex[:6]}"
-        if config.env == "local" and room_id in ("dev-local-test", "playwright-dev-test"):
-            room_id = f"playwright-hf001-{uuid.uuid4().hex[:6]}"
+        room_id, iso_mode = resolve_isolated_room(config, options, "hf001")
 
         checks: List[Dict[str, Any]] = []
         matrix_rows: List[Dict[str, Any]] = []
@@ -78,8 +77,10 @@ class HF001TwoPartyAudioScenario(BaseScenario):
         per_mode_results: Dict[str, Dict[str, Dict[str, Any]]] = {}
         sfu_snapshot: Dict[str, Any] = {"status": "not_queried"}
         shaping_mode = "cdp_fallback"
+        browser_version = "unknown"
 
         async with BrowserHarness(config, use_netem=True) as harness:
+            browser_version = harness.browser_version
             for mode in ns_modes:
                 ns_enabled = str(mode).lower() == "on"
                 mode_label = "NS ON" if ns_enabled else "NS OFF"
@@ -115,7 +116,11 @@ class HF001TwoPartyAudioScenario(BaseScenario):
                 mode_res["1"] = {"pass": s1_ok, "notes": s1_detail, "ts": datetime.datetime.now().strftime("%H:%M:%S")}
                 checks.append(make_check(
                     f"HF001-{mode.upper()}-S1", f"Baseline 2-Way Audio ({mode_label})",
-                    "PASS" if s1_ok else "FAIL", s1_detail, rtc_ids=["RTC-001", "RTC-007", "RTC-010"],
+                    "PASS" if s1_ok else fwd.get("attributed_status", "FAIL"),
+                    f"{s1_detail} | {fwd.get('diag_summary', '')}",
+                    rtc_ids=["RTC-001", "RTC-007", "RTC-010"],
+                    failure_class="NONE" if s1_ok else fwd.get("failure_class", "APP_DEFECT"),
+                    diagnostics=fwd.get("diagnostics"),
                 ))
                 rca_rows.append(_rca_row(f"1. Baseline ({mode_label})", fwd, sfu_snapshot))
                 log_cb(f"[HF001.1] [{mode_label}] S1 -> {'PASS' if s1_ok else 'FAIL'}: {s1_detail}")
@@ -247,11 +252,13 @@ class HF001TwoPartyAudioScenario(BaseScenario):
                     "ns_off": f"{'PASS' if off_r['pass'] else 'FAIL'} — {off_r['notes']}" if off_r else "SKIPPED",
                 })
 
-        any_fail = any(c["status"] == "FAIL" for c in checks)
+        any_fail = any(c["status"] in ("FAIL", "INCONCLUSIVE") for c in checks)
         status = "FAIL" if any_fail else "PASS (PENDING HUMAN DEVICE TEST)"
         return {
             "status": status,
             "room_id": room_id,
+            "room_isolation_mode": iso_mode,
+            "browser_version": browser_version,
             "shaping_mode": shaping_mode,
             "checks": checks,
             "matrix": matrix_rows,
