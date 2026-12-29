@@ -19,11 +19,59 @@ from core.media_verifier import (
     ensure_distinct_wav,
     ensure_distinct_y4m,
     get_media_profile,
+    resolve_camera_profile,
     verify_remote_audio_signal,
     verify_remote_video_rendering,
 )
 from core.netem_shaper import NetemShaper, is_linux_netem_available
 from core.redactor import redact_text
+
+
+def parse_room_slug(raw_input: str) -> str:
+    """Extracts a clean room slug from a raw slug, /join/<slug>, /meeting/<slug>, or full URL (QA-07)."""
+    val = (raw_input or "").strip()
+    if not val:
+        return ""
+    m = re.search(r"/(?:join|meeting)/([^/?#]+)", val, re.I)
+    if m:
+        return m.group(1).strip()
+    val = val.split("?", 1)[0].split("#", 1)[0].strip("/")
+    return val.split("/")[-1] if "/" in val else val
+
+
+async def check_room_availability(config: TargetConfig, room_input: str, timeout_s: float = 10.0) -> Dict[str, Any]:
+    """Checks whether a target room slug/URL is reachable without creating or deleting rooms (QA-07)."""
+    import aiohttp
+
+    slug = parse_room_slug(room_input)
+    if not slug:
+        return {"ok": False, "room_slug": "", "reason": "Empty room slug or URL."}
+    join_url = f"{config.frontend_url}/join/{slug}"
+    meeting_url = f"{config.frontend_url}/meeting/{slug}"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s)) as sess:
+            async with sess.get(join_url, allow_redirects=True) as resp:
+                html = await resp.text()
+                invalid = "invalid room url" in html.lower()
+                return {
+                    "ok": resp.status == 200 and not invalid,
+                    "room_slug": slug,
+                    "join_url": join_url,
+                    "meeting_url": meeting_url,
+                    "http_status": resp.status,
+                    "invalid_room_detected": invalid,
+                    "reason": "Invalid Room URL reported by frontend" if invalid else f"HTTP {resp.status}",
+                }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "room_slug": slug,
+            "join_url": join_url,
+            "meeting_url": meeting_url,
+            "http_status": None,
+            "invalid_room_detected": False,
+            "reason": redact_text(str(exc)),
+        }
 
 
 def is_xvfb_available() -> bool:
@@ -644,13 +692,16 @@ class BrowserParticipant:
                 let inboundAudioBytes = 0;
                 let inboundAudioLost = 0;
                 let outboundVideoPackets = 0;
+                let outboundVideoBytes = 0;
                 let inboundVideoPackets = 0;
+                let inboundVideoBytes = 0;
                 let inboundVideoPacketsLost = 0;
                 let inboundVideoJitterMs = null;
                 let framesReceived = 0;
                 let framesDecoded = 0;
                 let framesDropped = 0;
                 let framesEncoded = 0;
+                let framesPerSecond = null;
                 let frameWidth = 0;
                 let frameHeight = 0;
                 let inboundPliCount = 0;
@@ -681,6 +732,7 @@ class BrowserParticipant:
                                 inboundAudioLost += Number(r.packetsLost || 0);
                             } else if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
                                 outboundVideoPackets += Number(r.packetsSent || 0);
+                                outboundVideoBytes += Number(r.bytesSent || 0);
                                 framesEncoded += Number(r.framesEncoded || 0);
                                 outboundPliCount += Number(r.pliCount || 0);
                                 activeSimulcastLayers.push({
@@ -693,7 +745,11 @@ class BrowserParticipant:
                                 });
                             } else if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
                                 inboundVideoPackets += Number(r.packetsReceived || 0);
+                                inboundVideoBytes += Number(r.bytesReceived || 0);
                                 inboundVideoPacketsLost += Number(r.packetsLost || 0);
+                                if (typeof r.framesPerSecond === 'number') {
+                                    framesPerSecond = Number(r.framesPerSecond.toFixed(1));
+                                }
                                 if (typeof r.jitter === 'number') {
                                     const jMs = Number((r.jitter * 1000).toFixed(2));
                                     inboundVideoJitterMs = inboundVideoJitterMs === null ? jMs : Math.max(inboundVideoJitterMs, jMs);
@@ -763,12 +819,15 @@ class BrowserParticipant:
                     : null;
 
                 const vProd = client?.localVideoProducer || null;
+                const aProd = client?.localAudioProducer || null;
                 const rawVideoTrack = vProd?.track || client?.localVideoTrack || null;
                 let cameraSourceResolution = null;
+                let cameraSourceFps = null;
                 if (rawVideoTrack && typeof rawVideoTrack.getSettings === 'function') {
                     try {
                         const s = rawVideoTrack.getSettings();
                         if (s && (s.width || s.height)) cameraSourceResolution = `${s.width || 0}x${s.height || 0}`;
+                        if (s && typeof s.frameRate === 'number') cameraSourceFps = Number(s.frameRate.toFixed(1));
                     } catch (_) {}
                 }
                 let cameraPermission = null;
@@ -803,25 +862,33 @@ class BrowserParticipant:
                 }
 
                 const meetingCtx = window.__KONN3CT_MEETING__;
+                const localPart = Array.isArray(meetingCtx?.participants)
+                    ? meetingCtx.participants.find((p) => p && (p.isLocal || p.isYou))
+                    : null;
                 const speakingLocal = Boolean(
                     meetingCtx?.participants?.some((p) => (p.isLocal || p.isYou) && p.isSpeaking)
                 );
 
                 return {
                     pcCount: seenPCs.length,
+                    participantId: localPart?.participantId || localPart?.id || client?.participantId || null,
+                    sessionId: client?.sessionId || client?.meetingId || null,
                     outboundAudioPackets,
                     outboundAudioBytes,
                     inboundAudioPackets,
                     inboundAudioBytes,
                     inboundAudioLost,
                     outboundVideoPackets,
+                    outboundVideoBytes,
                     inboundVideoPackets,
+                    inboundVideoBytes,
                     inboundVideoPacketsLost,
                     inboundVideoJitterMs,
                     framesReceived,
                     framesDecoded,
                     framesDropped,
                     framesEncoded,
+                    framesPerSecond,
                     frameWidth,
                     frameHeight,
                     inboundPliCount,
@@ -833,9 +900,12 @@ class BrowserParticipant:
                     hasLocalVideoProducer: Boolean(vProd && !vProd.closed),
                     localVideoProducerId: vProd?.id || null,
                     localVideoProducerPaused: vProd ? Boolean(vProd.paused) : null,
+                    localAudioProducerId: aProd?.id || null,
                     cameraTrackEnabled: rawVideoTrack ? Boolean(rawVideoTrack.enabled) : null,
+                    cameraTrackMuted: rawVideoTrack ? Boolean(rawVideoTrack.muted) : null,
                     cameraTrackReadyState: rawVideoTrack ? rawVideoTrack.readyState : null,
                     cameraSourceResolution,
+                    cameraSourceFps,
                     cameraPermission,
                     remoteVideoConsumers,
                     audioElements,
@@ -853,19 +923,24 @@ class BrowserParticipant:
 
         return {
             "pc_count": raw["pcCount"],
+            "participant_id": raw["participantId"],
+            "session_id": raw["sessionId"],
             "outbound_audio_packets": raw["outboundAudioPackets"],
             "outbound_audio_bytes": raw["outboundAudioBytes"],
             "inbound_audio_packets": raw["inboundAudioPackets"],
             "inbound_audio_bytes": raw["inboundAudioBytes"],
             "inbound_audio_lost": raw["inboundAudioLost"],
             "outbound_video_packets": raw["outboundVideoPackets"],
+            "outbound_video_bytes": raw["outboundVideoBytes"],
             "inbound_video_packets": raw["inboundVideoPackets"],
+            "inbound_video_bytes": raw["inboundVideoBytes"],
             "inbound_video_packets_lost": raw["inboundVideoPacketsLost"],
             "inbound_video_jitter_ms": raw["inboundVideoJitterMs"],
             "frames_received": raw["framesReceived"],
             "frames_decoded": raw["framesDecoded"],
             "frames_dropped": raw["framesDropped"],
             "frames_encoded": raw["framesEncoded"],
+            "frames_per_second": raw["framesPerSecond"],
             "frame_width": raw["frameWidth"],
             "frame_height": raw["frameHeight"],
             "inbound_pli_count": raw["inboundPliCount"],
@@ -877,9 +952,12 @@ class BrowserParticipant:
             "has_local_video_producer": raw["hasLocalVideoProducer"],
             "local_video_producer_id": raw["localVideoProducerId"],
             "local_video_producer_paused": raw["localVideoProducerPaused"],
+            "local_audio_producer_id": raw["localAudioProducerId"],
             "camera_track_enabled": raw["cameraTrackEnabled"],
+            "camera_track_muted": raw["cameraTrackMuted"],
             "camera_track_ready_state": raw["cameraTrackReadyState"],
             "camera_source_resolution": raw["cameraSourceResolution"],
+            "camera_source_fps": raw["cameraSourceFps"],
             "camera_permission": raw["cameraPermission"],
             "remote_video_consumers": raw["remoteVideoConsumers"],
             "audio_elements": raw["audioElements"],
@@ -894,6 +972,67 @@ class BrowserParticipant:
             "console_errors": list(self.console_errors),
             "page_errors": list(self.page_errors),
         }
+
+    async def get_room_participants_snapshot(self, automated_names: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Distinguishes automated QA bot participants from human participants in the active room (QA-07)."""
+        auto_set = [n.strip().lower() for n in (automated_names or []) if n]
+        snap = await self.page.evaluate(
+            r"""(autoNames) => {
+                const ctx = window.__KONN3CT_MEETING__;
+                const parts = Array.isArray(ctx?.participants) ? ctx.participants : [];
+                const isAuto = (name) => {
+                    const low = (name || '').trim().toLowerCase();
+                    if (!low) return false;
+                    if (autoNames.includes(low)) return true;
+                    return /^\[qa\]|\b(qa|anp|advnet|netres|hf00|mp|jrn|cx|soak|video)\s+(sender|receiver|viewer|peer|bot)\b/i.test(name || '');
+                };
+                const rows = parts.map(p => ({
+                    id: p.participantId || p.id || null,
+                    name: p.name || '',
+                    is_local: Boolean(p.isLocal || p.isYou),
+                    role: isAuto(p.name) ? 'automated' : 'human',
+                }));
+                return {
+                    total: rows.length,
+                    automated_count: rows.filter(r => r.role === 'automated').length,
+                    human_count: rows.filter(r => r.role === 'human').length,
+                    participants: rows,
+                };
+            }""",
+            auto_set,
+        )
+        return snap
+
+    async def collect_signaling_consistency_state(self) -> Dict[str, Any]:
+        """Captures all 14 QA-25 signaling & Redis consistency fields (explicit UNAVAILABLE if unexposed)."""
+        raw = await self.page.evaluate(
+            r"""() => {
+                const w = window.__KONN3CT_WEBRTC__ || {};
+                const ctx = window.__KONN3CT_MEETING__ || {};
+                const qa = window.__DEV_QA__ || {};
+                const local = Array.isArray(ctx.participants)
+                    ? ctx.participants.find(p => p && (p.isLocal || p.isYou))
+                    : null;
+                const val = (v) => (v === undefined || v === null || v === '') ? 'UNAVAILABLE' : v;
+                return {
+                    signaling_pod_id: val(w.signalingPodId || w.podId),
+                    participant_id: val(local?.participantId || local?.id || w.participantId),
+                    session_generation: val(w.sessionGeneration ?? local?.sessionGeneration),
+                    camera_intent: val(w.cameraIntent ?? w.desiredCameraOn),
+                    camera_state: val(local?.isVideoOn ?? (w.localVideoProducer ? !w.localVideoProducer.closed : null)),
+                    microphone_state: val(local?.isAudioOn ?? (w.localAudioProducer ? !w.localAudioProducer.closed : null)),
+                    audio_only_mode: val(w.isAudioOnlyMode ?? ctx.isAudioOnlyMode),
+                    video_suspension_reason: val(w.videoSuspensionReason ?? w.degradationStage),
+                    participant_state_revision: val(local?.stateRevision ?? w.participantStateRevision),
+                    participant_snapshot_timestamp: val(ctx.snapshotTimestamp ?? w.participantSnapshotTimestamp),
+                    redis_persistence_timestamp: val(w.redisPersistenceTimestamp),
+                    websocket_reconnect_count: Array.isArray(qa.wsRecoveryEvents) ? qa.wsRecoveryEvents.length : 'UNAVAILABLE',
+                    adaptation_epoch: val(w.adaptationEpoch),
+                    stale_event_rejection: val(w.staleEventRejectionCount),
+                };
+            }"""
+        )
+        return raw
 
     async def verify_remote_video(
         self,
@@ -1303,6 +1442,8 @@ class BrowserHarness:
         name: str,
         shaped: bool = False,
         media_profile_index: Optional[int] = None,
+        camera_resolution: Optional[str] = None,
+        camera_fps: Optional[int] = None,
     ) -> BrowserParticipant:
         assert self.browser is not None
         shaper: Optional[NetemShaper] = None
@@ -1311,11 +1452,19 @@ class BrowserHarness:
         media_profile: Optional[Dict[str, Any]] = None
 
         if media_profile_index is not None:
+            cam_prof = resolve_camera_profile(camera_resolution, camera_fps)
             media_profile = get_media_profile(media_profile_index)
-            y4m_path = ensure_distinct_y4m(media_profile_index)
+            y4m_path = ensure_distinct_y4m(
+                media_profile_index,
+                width=cam_prof["width"],
+                height=cam_prof["height"],
+                fps=cam_prof["fps"],
+            )
             wav_path = ensure_distinct_wav(media_profile_index)
             media_profile["y4m_path"] = y4m_path
             media_profile["wav_path"] = wav_path
+            media_profile["camera_resolution"] = f"{cam_prof['width']}x{cam_prof['height']}"
+            media_profile["camera_fps"] = cam_prof["fps"]
             participant_args = [
                 a for a in participant_args if not a.startswith("--use-file-for-fake-")
             ]

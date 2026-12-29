@@ -18,6 +18,7 @@ from core.media_verifier import (
 )
 from core.release_gate import normalize_failure_class, normalize_status
 from core.resource_monitor import capture_host_resources
+from core.root_cause import localize_root_cause
 
 LogCallback = Callable[[str], None]
 
@@ -35,21 +36,44 @@ def make_check(
     actual: str = "",
     diagnostics: Optional[Dict[str, Any]] = None,
     execution_scope: str = "independent",
+    suspected_component: Optional[str] = None,
+    confidence: Optional[str] = None,
+    recommended_owner: Optional[str] = None,
+    originating_defect_id: Optional[str] = None,
+    is_dependent_failure: bool = False,
+    root_cause: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     st_norm = normalize_status(status)
     fc = normalize_failure_class(failure_class, st_norm)
+    rc = root_cause
+    if rc is None and isinstance(diagnostics, dict) and st_norm not in ("PASS", "QUICK_SMOKE_PASS", "NOT_APPLICABLE"):
+        rc = localize_root_cause(
+            sender_diag=diagnostics.get("sender"),
+            receiver_diag=diagnostics.get("receiver"),
+            sfu_diag=diagnostics.get("media_server"),
+            network_diag=diagnostics.get("network"),
+        )
+    ev_comp = (diagnostics or {}).get("evidence_completeness_pct") if isinstance(diagnostics, dict) else None
     return {
         "id": check_id,
         "rtc_ids": list(rtc_ids or []),
         "name": name,
         "status": status,
+        "verdict": st_norm,
         "failure_class": fc,
+        "suspected_component": suspected_component or ((rc or {}).get("suspected_component") if rc else ("NONE" if st_norm in ("PASS", "QUICK_SMOKE_PASS") else "UNATTRIBUTED")),
+        "confidence": confidence or ((rc or {}).get("confidence") if rc else ("HIGH" if st_norm in ("PASS", "QUICK_SMOKE_PASS") else "LOW")),
+        "evidence_completeness": ev_comp if ev_comp is not None else "UNAVAILABLE",
+        "recommended_owner": recommended_owner or ((rc or {}).get("recommended_owner") if rc else None),
+        "originating_defect_id": originating_defect_id,
+        "is_dependent_failure": bool(is_dependent_failure),
         "execution_scope": execution_scope,
         "recovery_s": round(float(recovery_s), 2) if isinstance(recovery_s, (int, float)) else None,
         "expected": expected,
         "actual": actual,
         "detail": detail,
         "diagnostics": diagnostics,
+        "root_cause": rc,
     }
 
 
@@ -72,7 +96,24 @@ def make_blocked_dependent_check(
         rtc_ids=rtc_ids,
         failure_class="BLOCKED_DEPENDENCY",
         execution_scope=execution_scope,
+        originating_defect_id=base_id,
+        is_dependent_failure=True,
+        suspected_component=baseline_check.get("suspected_component"),
+        recommended_owner=baseline_check.get("recommended_owner"),
     )
+
+
+def block_dependent_checks(
+    specs: List[Tuple[str, str, List[str]]],
+    baseline_check: Dict[str, Any],
+    *,
+    execution_scope: str = "independent",
+) -> List[Dict[str, Any]]:
+    """Batch-builds BLOCKED_DEPENDENCY checks linked to a single originating baseline failure."""
+    return [
+        make_blocked_dependent_check(cid, cname, baseline_check, rtc_ids=rids, execution_scope=execution_scope)
+        for cid, cname, rids in specs
+    ]
 
 
 def resolve_isolated_room(

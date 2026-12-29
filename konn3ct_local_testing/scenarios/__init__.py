@@ -13,6 +13,7 @@ from scenarios.harness_self_test import HarnessSelfTestScenario
 from scenarios.hf001_two_party_audio import HF001TwoPartyAudioScenario
 from scenarios.hf0025_escaped_defects import HF0025EscapedDefectsScenario
 from scenarios.hf002_video_recovery import HF002VideoRecoveryScenario
+from scenarios.hf003_verification import HF003VerificationScenario
 from scenarios.local_bot_load import LocalBotLoadScenario
 from scenarios.multi_participant_recovery import MultiParticipantRecoveryScenario
 from scenarios.network_resilience import NetworkResilienceScenario
@@ -24,6 +25,7 @@ from scenarios.video_and_screenshare import VideoAndScreenShareScenario
 SCENARIO_LIST: List[BaseScenario] = [
     HarnessSelfTestScenario(),
     HF0025EscapedDefectsScenario(),
+    HF003VerificationScenario(),
     HF001TwoPartyAudioScenario(),
     HF002VideoRecoveryScenario(),
     ANPNetworkProfilesScenario(),

@@ -11,8 +11,10 @@ from typing import Any, Dict, List
 
 from core.config import BASE_DIR, TargetConfig
 from core.redactor import redact_obj, redact_text
+from core.regression_register import regression_register
 from core.release_gate import evaluate_release_gate, normalize_failure_class, normalize_status
-from core.resource_monitor import get_qa_repo_version
+from core.repro_package import write_level2_level3_artifacts
+from core.resource_monitor import capture_qa_tooling_snapshot
 
 REPORTS_ROOT = BASE_DIR / "reports"
 
@@ -306,7 +308,7 @@ def write_report(
         "source": "unverified_dashboard_input",
         "note": "Build verifier was not executed for this run.",
     }
-    qa_tooling = get_qa_repo_version(browser_version=redacted_result.get("browser_version"))
+    qa_tooling = capture_qa_tooling_snapshot(browser_version=redacted_result.get("browser_version"))
     screenshots = _collect_screenshots(run_dir)
     checks = _extract_canonical_checks(redacted_result)
     rec_vals = [float(c["recovery_s"]) for c in checks if isinstance(c.get("recovery_s"), (int, float))]
@@ -395,6 +397,8 @@ def write_report(
     md_path.write_text(md_clean, encoding="utf-8")
     coverage_path.write_text(json.dumps(coverage, indent=2), encoding="utf-8")
 
+    extra_artifacts = write_level2_level3_artifacts(run_dir, record, secrets=secrets)
+    recurrences = regression_register.record_run_outcomes(exec_id, resolved_sha or "UNVERIFIED", checks)
     manifest = {
         "execution_id": exec_id,
         "suite_id": suite_id,
@@ -419,11 +423,13 @@ def write_report(
         "avg_recovery_s": avg_rec,
         "max_recovery_s": max_rec,
         "reconciliation_ok": reconciliation_ok,
+        "regression_recurrences": recurrences,
         "files": [
             "report.md",
             "results.json",
             "execution_manifest.json",
             "coverage_matrix.json",
+            *extra_artifacts.values(),
             *screenshots,
         ],
     }
@@ -442,5 +448,7 @@ def write_report(
         "avg_recovery_s": avg_rec,
         "max_recovery_s": max_rec,
         "reconciliation_ok": reconciliation_ok,
+        "regression_recurrences": recurrences,
+        "extra_artifacts": extra_artifacts,
         "build_verification": record["build_verification"],
     }

@@ -13,6 +13,7 @@ CANONICAL_STATUSES = (
     "BLOCKED",
     "SKIPPED",
     "PENDING HUMAN DEVICE TEST",
+    "NOT_APPLICABLE",
 )
 
 FAILURE_CLASSES = (
@@ -26,6 +27,8 @@ FAILURE_CLASSES = (
     "BLOCKED_REQUIREMENT",
     "BLOCKED_DEPENDENCY",
     "PENDING_HUMAN",
+    "PENDING_HUMAN_TEST",
+    "NOT_APPLICABLE",
 )
 
 
@@ -34,13 +37,17 @@ def normalize_failure_class(raw: str | None, canonical_status: str) -> str:
     fc = str(raw or "").strip().upper()
     if fc == "INFRA_FAILURE":
         fc = "INFRASTRUCTURE_ERROR"
+    if fc == "PENDING_HUMAN":
+        fc = "PENDING_HUMAN_TEST"
     if fc in FAILURE_CLASSES:
         return fc
     st = str(canonical_status or "").upper()
     if st in ("PASS", "QUICK_SMOKE_PASS"):
         return "NONE"
     if st == "PENDING HUMAN DEVICE TEST":
-        return "PENDING_HUMAN"
+        return "PENDING_HUMAN_TEST"
+    if st == "NOT_APPLICABLE":
+        return "NOT_APPLICABLE"
     if st == "BLOCKED":
         return "BLOCKED_REQUIREMENT"
     if st == "INCONCLUSIVE":
@@ -57,11 +64,13 @@ def normalize_status(raw: str) -> str:
     s = str(raw or "").strip().upper()
     if s in ("PASS", "OK", "PASSED"):
         return "PASS"
+    if s in ("NOT_APPLICABLE", "N/A", "NA"):
+        return "NOT_APPLICABLE"
     if s.startswith("QUICK_SMOKE_PASS"):
         return "QUICK_SMOKE_PASS"
     if s.startswith("PASS") and "PENDING HUMAN" in s:
         return "PENDING HUMAN DEVICE TEST"
-    if "PENDING HUMAN" in s or s == "PENDING_HUMAN":
+    if "PENDING HUMAN" in s or s in ("PENDING_HUMAN", "PENDING_HUMAN_TEST"):
         return "PENDING HUMAN DEVICE TEST"
     if "INCONCLUSIVE" in s:
         return "INCONCLUSIVE"
@@ -81,6 +90,8 @@ def normalize_status(raw: str) -> str:
 
 def count_checks(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
     counts: Dict[str, Any] = {
+        "planned": 0,
+        "executed": 0,
         "pass": 0,
         "fail": 0,
         "inconclusive": 0,
@@ -88,29 +99,47 @@ def count_checks(checks: List[Dict[str, Any]]) -> Dict[str, Any]:
         "blocked": 0,
         "skipped": 0,
         "pending_human": 0,
+        "not_applicable": 0,
         "total": 0,
+        "unique_suspected_defects": 0,
+        "dependent_failures": 0,
         "failure_class_breakdown": {},
     }
     fc_map: Dict[str, int] = {}
+    unique_defect_ids = set()
     for chk in checks:
         st = normalize_status(chk.get("status", ""))
         fc = normalize_failure_class(chk.get("failure_class"), st)
         counts["total"] += 1
+        counts["planned"] += 1
         fc_map[fc] = fc_map.get(fc, 0) + 1
+        is_dep = bool(chk.get("is_dependent_failure")) or fc == "BLOCKED_DEPENDENCY"
+        if is_dep and st in ("BLOCKED", "FAIL"):
+            counts["dependent_failures"] += 1
         if st in ("PASS", "QUICK_SMOKE_PASS"):
             counts["pass"] += 1
+            counts["executed"] += 1
         elif st == "FAIL":
             counts["fail"] += 1
+            counts["executed"] += 1
+            if not is_dep:
+                unique_defect_ids.add(chk.get("originating_defect_id") or chk.get("id"))
         elif st == "INCONCLUSIVE":
             counts["inconclusive"] += 1
+            counts["executed"] += 1
         elif st == "FLAKY":
             counts["flaky"] += 1
+            counts["executed"] += 1
+            unique_defect_ids.add(chk.get("originating_defect_id") or chk.get("id"))
         elif st == "BLOCKED":
             counts["blocked"] += 1
         elif st == "SKIPPED":
             counts["skipped"] += 1
         elif st == "PENDING HUMAN DEVICE TEST":
             counts["pending_human"] += 1
+        elif st == "NOT_APPLICABLE":
+            counts["not_applicable"] += 1
+    counts["unique_suspected_defects"] = len(unique_defect_ids)
     counts["failure_class_breakdown"] = dict(sorted(fc_map.items()))
     return counts
 
@@ -172,8 +201,11 @@ def evaluate_release_gate(
         blocking_reasons.append(f"{counts['pending_human']} check(s) PENDING HUMAN DEVICE TEST.")
     if quick_mode:
         blocking_reasons.append("Executed in Quick Smoke mode (NOT Full Regression).")
-    if not b_info.get("verified"):
-        blocking_reasons.append("Deployed build identity (commit SHA) is unverified.")
+    build_status = str(b_info.get("build_status") or ("VERIFIED" if b_info.get("verified") else "UNVERIFIED")).upper()
+    if build_status in ("MISMATCH", "BUILD CHANGED"):
+        blocking_reasons.append(f"Build verification status is {build_status}.")
+    elif not b_info.get("verified"):
+        blocking_reasons.append(f"Deployed build identity (commit SHA) is {build_status}.")
     if require_sfu_metrics and sfu.get("status") != "ok":
         blocking_reasons.append(f"SFU metrics unavailable ({sfu.get('status', 'missing')}).")
     if not reconciliation_ok:

@@ -1,10 +1,10 @@
 # Negative-Control Validation Report (`NEGATIVE_CONTROL_VALIDATION_REPORT.md`)
 
-- **Timestamp:** `2026-12-29T10:44:45`
+- **Timestamp:** `2026-12-29T11:44:16`
 - **Overall Status:** **PASS**
 - **Production Safety Guard Verified:** `True`
-- **Negative Controls Detected:** **12 / 12**
-- **Positive Controls Passed:** **3 / 3**
+- **Negative Controls Detected:** **14 / 14**
+- **Positive Controls Passed:** **6 / 6**
 
 ## Control Matrix
 
@@ -25,6 +25,11 @@
 | NC-11 | `negative_control` | Requested NetEm profile did not take effect (unverified probe) | `FAIL / NETWORK_SIMULATION_ERROR` | `FAIL / NETWORK_SIMULATION_ERROR` | PASS |
 | NC-12 | `negative_control` | Visible <video> element attached but pixel motion measurement unavailable (mad=None) | `INCONCLUSIVE / INCONCLUSIVE` | `INCONCLUSIVE / INCONCLUSIVE` | PASS |
 | PC-03 | `positive_control` | Regression guard: BOT-03 rejects Video=FAIL, BOT-06 rejects dead audio, failed baseline emits BLOCKED_DEPENDENCY | `b3_bad=False, b3_good=True, b6_dead_audio=False, blocked=BLOCKED_DEPENDENCY` | `b3_bad=False, b3_good=True, b6_dead_audio=False, blk=BLOCKED/BLOCKED_DEPENDENCY` | PASS |
+| NC-13 | `negative_control` | Live moving video rendered while UI camera indicator shows OFF | `Participant-state inconsistency` | `Participant-state inconsistency` | PASS |
+| NC-14 | `negative_control` | Simulated Chromium process crash | `FAIL / INFRASTRUCTURE_ERROR` | `FAIL / INFRASTRUCTURE_ERROR` | PASS |
+| PC-04 | `positive_control` | None (intentional camera-off correctly represented) | `INTENTIONALLY_OFF` | `INTENTIONALLY_OFF` | PASS |
+| PC-05 | `positive_control` | None (intentional microphone mute preserving privacy) | `INTENTIONALLY_MUTED` | `INTENTIONALLY_MUTED` | PASS |
+| PC-06 | `positive_control` | None (valid Audio-Only fallback: audio verified + video policy-suppressed + banner shown) | `True` | `True` | PASS |
 
 ---
 

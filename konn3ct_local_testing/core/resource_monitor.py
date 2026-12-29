@@ -103,8 +103,75 @@ def _count_posix_runtime() -> Dict[str, Optional[int]]:
     return {"netns_count": netns_count, "xvfb_count": xvfb_count}
 
 
-def capture_host_resources() -> Dict[str, Any]:
-    """Captures a lightweight host CPU, memory, Chromium, netns, and Xvfb snapshot."""
+def _read_disk_usage() -> Dict[str, Optional[float]]:
+    try:
+        du = shutil.disk_usage(str(BASE_DIR))
+        free_gb = round(du.free / (1024.0 ** 3), 2)
+        total_gb = round(du.total / (1024.0 ** 3), 2)
+        used_pct = round(((du.total - du.free) / du.total) * 100.0, 1) if du.total > 0 else 0.0
+        return {"disk_total_gb": total_gb, "disk_free_gb": free_gb, "disk_used_pct": used_pct}
+    except Exception:
+        return {"disk_total_gb": None, "disk_free_gb": None, "disk_used_pct": None}
+
+
+def _read_linux_net_dev() -> Dict[str, Any]:
+    path = Path("/proc/net/dev")
+    if not path.exists():
+        return {"rx_bytes": None, "tx_bytes": None, "rx_errors": None, "tx_errors": None, "rx_drops": None, "tx_drops": None}
+    try:
+        rx_b = tx_b = rx_e = tx_e = rx_d = tx_d = 0
+        for line in path.read_text(encoding="utf-8").splitlines()[2:]:
+            if ":" not in line:
+                continue
+            iface, rest = line.split(":", 1)
+            if iface.strip() == "lo":
+                continue
+            cols = rest.split()
+            if len(cols) >= 12:
+                rx_b += int(cols[0])
+                rx_e += int(cols[2])
+                rx_d += int(cols[3])
+                tx_b += int(cols[8])
+                tx_e += int(cols[10])
+                tx_d += int(cols[11])
+        return {"rx_bytes": rx_b, "tx_bytes": tx_b, "rx_errors": rx_e, "tx_errors": tx_e, "rx_drops": rx_d, "tx_drops": tx_d}
+    except Exception:
+        return {"rx_bytes": None, "tx_bytes": None, "rx_errors": None, "tx_errors": None, "rx_drops": None, "tx_drops": None}
+
+
+def _read_cgroup_limits() -> Dict[str, Any]:
+    """Read-only cgroup v2 check when running inside a container."""
+    cg_mem = Path("/sys/fs/cgroup/memory.current")
+    cg_cpu = Path("/sys/fs/cgroup/cpu.stat")
+    out: Dict[str, Any] = {"cgroup_memory_mb": None, "cgroup_nr_throttled": None}
+    try:
+        if cg_mem.exists():
+            raw = cg_mem.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                out["cgroup_memory_mb"] = round(int(raw) / (1024.0 * 1024.0), 1)
+        if cg_cpu.exists():
+            for ln in cg_cpu.read_text(encoding="utf-8").splitlines():
+                if ln.startswith("nr_throttled "):
+                    val = ln.split()[1]
+                    if val.isdigit():
+                        out["cgroup_nr_throttled"] = int(val)
+    except Exception:
+        pass
+    return out
+
+
+DEFAULT_THRESHOLDS = {
+    "cpu_max_pct": 95.0,
+    "mem_min_avail_mb": 512.0,
+    "disk_min_free_gb": 1.0,
+    "load_max_per_cpu": 2.0,
+}
+
+
+def capture_host_resources(thresholds: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+    """Captures host CPU, memory, disk, network errors/drops, cgroup, Chromium, netns, and Xvfb snapshot (QA-09)."""
+    th = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
+    cpu_cnt = os.cpu_count() or 1
     load_avg_1m: Optional[float] = None
     if os.name == "posix":
         try:
@@ -114,33 +181,68 @@ def capture_host_resources() -> Dict[str, Any]:
 
     cpu_util_pct = _sample_linux_cpu_pct() if os.name == "posix" else None
     mem = _read_linux_mem()
+    disk = _read_disk_usage()
+    net = _read_linux_net_dev()
+    cg = _read_cgroup_limits()
     chrom = _count_chromium_procs()
     rt = _count_posix_runtime()
 
     mem_avail = mem["mem_available_mb"]
     infra_healthy = True
     health_notes = []
-    if mem_avail is not None and mem_avail < 512.0:
+    if mem_avail is not None and mem_avail < th["mem_min_avail_mb"]:
         infra_healthy = False
-        health_notes.append(f"Low available RAM ({mem_avail} MB < 512 MB)")
-    if cpu_util_pct is not None and cpu_util_pct > 95.0:
+        health_notes.append(f"Low available RAM ({mem_avail} MB < {th['mem_min_avail_mb']} MB)")
+    if cpu_util_pct is not None and cpu_util_pct > th["cpu_max_pct"]:
         infra_healthy = False
-        health_notes.append(f"CPU saturated ({cpu_util_pct}% > 95%)")
+        health_notes.append(f"CPU saturated ({cpu_util_pct}% > {th['cpu_max_pct']}%)")
+    if disk["disk_free_gb"] is not None and disk["disk_free_gb"] < th["disk_min_free_gb"]:
+        infra_healthy = False
+        health_notes.append(f"Low free disk ({disk['disk_free_gb']} GB < {th['disk_min_free_gb']} GB)")
+    if load_avg_1m is not None and load_avg_1m > (cpu_cnt * th["load_max_per_cpu"]):
+        infra_healthy = False
+        health_notes.append(f"High load average ({load_avg_1m} > {cpu_cnt * th['load_max_per_cpu']:.1f})")
 
     return {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
-        "cpu_count": os.cpu_count() or 1,
+        "cpu_count": cpu_cnt,
         "load_avg_1m": load_avg_1m,
         "cpu_util_pct": cpu_util_pct,
         "mem_total_mb": mem["mem_total_mb"],
         "mem_available_mb": mem_avail,
         "mem_used_pct": mem["mem_used_pct"],
+        **disk,
+        "net_rx_errors": net["rx_errors"],
+        "net_tx_errors": net["tx_errors"],
+        "net_rx_drops": net["rx_drops"],
+        "net_tx_drops": net["tx_drops"],
+        **cg,
         "chromium_proc_count": chrom["chromium_proc_count"],
         "chromium_rss_mb": chrom["chromium_rss_mb"],
         "netns_count": rt["netns_count"],
         "xvfb_count": rt["xvfb_count"],
+        "thresholds": th,
         "infra_healthy": infra_healthy,
         "health_notes": health_notes,
+    }
+
+
+def capture_qa_tooling_snapshot(
+    browser_version: Optional[str] = None,
+    camera_fixture_version: str = "y4m-rgb-bar-v2 (320x240@15 default)",
+    network_profile_version: str = "ANP-v1.2",
+    test_specification_version: str = "RTC-001..100 v1.2",
+) -> Dict[str, Any]:
+    """Full QA-12 tooling traceability snapshot."""
+    base = get_qa_repo_version(browser_version=browser_version)
+    return {
+        **base,
+        "qa_automation_commit_sha": base["qa_git_sha"],
+        "test_specification_version": test_specification_version,
+        "operating_system": platform.system(),
+        "kernel_version": platform.release(),
+        "network_profile_version": network_profile_version,
+        "camera_fixture_version": camera_fixture_version,
     }
 
 

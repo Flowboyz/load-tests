@@ -78,6 +78,7 @@
     </div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <span id="buildPill"><span class="badge warn">Build: Checking...</span></span>
+      <span class="badge">{{ 'Role: ' ~ user_role }}</span>
       <span class="badge {{ 'ok' if netem_available else '' }}">{{ 'NetEm: Linux UDP tc active' if netem_available else 'NetEm: CDP Fallback' }}</span>
       <span id="healthStatusPill"><span class="badge">Preflight: Not checked</span></span>
       {% if auth_enabled %}
@@ -114,21 +115,46 @@
         <input id="frontendUrl" type="text" placeholder="https://meet.konn3ct.net" />
         <label>Signaling / API URL</label>
         <input id="apiUrl" type="text" placeholder="https://meetingapi.konn3ct.net" />
-        <label>Target Room Slug</label>
-        <input id="roomSlug" type="text" placeholder="testingg" />
+        <label>Target Room Slug or Meeting URL (user-controlled)</label>
+        <input id="roomSlug" type="text" placeholder="testingg or https://meet.konn3ct.net/meeting/testingg" />
+        <div class="row" style="margin-top:6px;">
+          <button type="button" class="secondary" onclick="checkRoomAvailabilityUI()">Check Room</button>
+          <button type="button" class="secondary" onclick="joinSelectedRoom()">Join Meeting</button>
+          <button type="button" class="secondary" id="copyRoomBtn" onclick="copyMeetingLink()">Copy Link</button>
+        </div>
+        <div id="roomCheckMsg" class="subtitle" style="margin-top:4px;"></div>
         <div class="row">
           <div><label>Executed By</label><input id="executedBy" type="text" /></div>
-          <div><label>Entered Commit SHA (unverified if API omits)</label><input id="commitSha" type="text" placeholder="a160cc5" /></div>
+          <div><label>Expected Build SHA (optional)</label><input id="commitSha" type="text" placeholder="b2df495" /></div>
         </div>
         <label>External API Key (optional, masked &amp; gitignored)</label>
         <input id="externalApiKey" type="password" placeholder="Leave blank to keep saved key" />
         <div id="apiKeyHint" class="subtitle" style="margin-top:3px;"></div>
 
-        <label style="margin-top:10px;">Execution Mode (Quick Smoke ≠ Full Regression)</label>
-        <select id="execMode">
-          <option value="quick_smoke">Quick Smoke (Fast checks — NOT Full Regression)</option>
-          <option value="full_regression">Full Regression (Complete waits &amp; durations)</option>
-        </select>
+        <div class="row" style="margin-top:10px;">
+          <div>
+            <label style="margin:0 0 3px;">Execution Mode</label>
+            <select id="execMode">
+              <option value="quick_smoke">Quick Smoke (NOT Full Regression)</option>
+              <option value="full_regression">Full Regression (Independent)</option>
+              <option value="continuous">Continuous (Same Meeting)</option>
+              <option value="stateful_recovery">Stateful Recovery</option>
+              <option value="soak">Soak (Extended)</option>
+              <option value="hybrid">Hybrid (Human + Bots)</option>
+              <option value="observer">Observer</option>
+              <option value="diagnostic">Diagnostic (Enhanced)</option>
+              <option value="comparative">Comparative (Build/Tool)</option>
+            </select>
+          </div>
+          <div>
+            <label style="margin:0 0 3px;">Camera Fixture</label>
+            <select id="cameraResolution">
+              {% for cp in camera_profiles %}
+              <option value="{{ cp }}" {{ 'selected' if cp == '320x240' else '' }}>{{ cp }}{{ ' (default)' if cp == '320x240' else '' }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
 
         <div class="checkbox-row">
           <input id="headedMode" type="checkbox" {{ '' if can_headed else 'disabled' }} />
@@ -211,6 +237,9 @@
           <h2 style="margin:0;">Live Execution Console &amp; Release Gate</h2>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span id="activeRunBadge" class="badge">Idle</span>
+            <button type="button" class="secondary" onclick="pauseBetweenTests()">Pause Between</button>
+            <button type="button" class="secondary" onclick="captureEvidenceNow()">Capture Evidence</button>
+            <button type="button" class="secondary" onclick="repeatLastScenario()">Repeat</button>
             <button type="button" id="copyLogsBtn" class="secondary" onclick="copyLiveLogs()">Copy Logs</button>
             <button id="stopBtn" class="danger" style="display:none;" onclick="stopActiveRun()">Stop</button>
           </div>
@@ -224,6 +253,21 @@
           <div class="kpi"><div class="val" id="kGate" style="font-size:0.78rem;">—</div><div class="lbl">GATE</div></div>
         </div>
         <pre id="liveLogs" class="logbox">Select a suite above and click Run.</pre>
+        <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+          <input id="obsNote" placeholder="Human observation / challenge note (never overwrites machine evidence)" style="flex:1;min-width:220px;" />
+          <button type="button" class="secondary" onclick="recordObservation('observation')">Record Observation</button>
+          <button type="button" class="secondary" onclick="recordObservation('flag_incorrect_pass')">Flag Incorrect PASS</button>
+          <button type="button" class="secondary" onclick="recordObservation('flag_incorrect_fail')">Flag Incorrect FAIL</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+          <h2 style="margin:0;">Automation Reliability Scorecard &amp; Telemetry Providers</h2>
+          <button type="button" class="secondary" onclick="loadScorecardAndTelemetry()">Refresh</button>
+        </div>
+        <div id="scorecardSummary" class="subtitle" style="margin-bottom:6px;">Loading scorecard...</div>
+        <div id="telemetryProviders" class="subtitle">Loading telemetry providers...</div>
       </div>
 
       <div class="card">
@@ -239,18 +283,32 @@
 
       <div class="card">
         <div class="row" style="margin-bottom:6px;">
-          <h2 style="margin:0;">Persistent Run History &amp; Build Comparison</h2>
+          <h2 style="margin:0;">Persistent Run History &amp; Multi-Run Comparison</h2>
           <div style="text-align:right;"><button class="secondary" onclick="loadHistory()">Refresh</button></div>
         </div>
         <div class="row" style="margin-bottom:8px;">
           <select id="cmpA"><option value="">Baseline run...</option></select>
           <select id="cmpB"><option value="">Candidate run...</option></select>
           <button class="secondary" style="flex:0 0 auto;" onclick="compareHistory()">Compare</button>
+          <button class="secondary" style="flex:0 0 auto;" onclick="exportCompare('xlsx')">Excel</button>
+          <button class="secondary" style="flex:0 0 auto;" onclick="exportCompare('pdf')">PDF</button>
+          <button class="secondary" style="flex:0 0 auto;" onclick="exportCompare('json')">JSON</button>
         </div>
         <div id="cmpOut" class="subtitle" style="margin-bottom:8px;"></div>
         <table>
           <thead><tr><th>Run</th><th>Suite</th><th>Mode</th><th>Build SHA</th><th>Status</th><th>Counts</th></tr></thead>
           <tbody id="historyBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:6px;">
+          <h2 style="margin:0;">Escaped-Defect Regression Register (HOTFIX-001/002/003)</h2>
+          <div style="text-align:right;"><button type="button" class="secondary" onclick="loadRegressions()">Refresh</button></div>
+        </div>
+        <table>
+          <thead><tr><th>Defect</th><th>NEOS</th><th>Status</th><th>Recurrences</th><th>Description</th></tr></thead>
+          <tbody id="regBody"></tbody>
         </table>
       </div>
 
@@ -383,10 +441,96 @@
         const r = await fetch('/api/build-info');
         const b = await r.json();
         const el = document.getElementById('buildPill');
-        el.innerHTML = b.verified
-          ? `<span class="badge ok" title="${b.note}">Build: ${b.verified_commit_sha} (Verified)</span>`
-          : `<span class="badge warn" title="${b.note}">Build: Unverified</span>`;
+        const st = b.build_status || (b.verified ? 'VERIFIED' : 'UNVERIFIED');
+        const cls = st === 'VERIFIED' ? 'ok' : (st === 'MISMATCH' || st === 'BUILD CHANGED' ? 'fail' : 'warn');
+        const sha = b.verified_commit_sha || b.app_build_id || '';
+        el.innerHTML = `<span class="badge ${cls}" title="${b.note || ''}">Build: ${sha ? sha + ' ' : ''}(${st})</span>`;
       } catch (_) {}
+    }
+    let lastSuiteId = null;
+    function roomMeetingUrl() {
+      const fe = (document.getElementById('frontendUrl').value || '').trim().replace(/\/+$/, '');
+      const raw = (document.getElementById('roomSlug').value || '').trim();
+      const m = raw.match(/\/(?:join|meeting)\/([^/?#]+)/i);
+      const slug = m ? m[1] : raw;
+      return slug ? `${fe}/meeting/${slug}` : fe;
+    }
+    async function checkRoomAvailabilityUI() {
+      const el = document.getElementById('roomCheckMsg');
+      el.textContent = 'Checking room...';
+      const d = await (await fetch('/api/room/check', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ room: document.getElementById('roomSlug').value.trim(), config: currentConfigPayload() }),
+      })).json();
+      el.textContent = d.ok ? `Available: ${d.meeting_url} (${d.reason})` : `Unavailable: ${d.reason}`;
+    }
+    function joinSelectedRoom() { window.open(roomMeetingUrl(), '_blank', 'noopener'); }
+    function copyMeetingLink() {
+      copyTextToClipboard(roomMeetingUrl()).then(ok => {
+        showToast(ok ? 'Copied meeting link.' : 'Copy failed — copy URL manually.');
+      });
+    }
+    async function pauseBetweenTests() {
+      if (!activeRunId) { showToast('No active run.'); return; }
+      const d = await (await fetch(`/api/runs/${activeRunId}/pause-toggle`, { method: 'POST' })).json();
+      showToast(d.ok ? `Pause between tests: ${d.paused_between_tests ? 'ON' : 'OFF'}` : (d.error || 'Error'));
+    }
+    async function captureEvidenceNow() {
+      if (!activeRunId) { showToast('No active run.'); return; }
+      const d = await (await fetch(`/api/runs/${activeRunId}/capture-evidence`, { method: 'POST' })).json();
+      showToast(d.ok ? `Evidence snapshot saved (${d.evidence.saved_file || 'ok'}).` : (d.error || 'Error'));
+    }
+    function repeatLastScenario() {
+      if (!lastSuiteId) { showToast('Run a scenario first.'); return; }
+      startScenario(lastSuiteId);
+    }
+    async function recordObservation(kind) {
+      if (!activeRunId) { showToast('Start or select a run first.'); return; }
+      const note = (document.getElementById('obsNote').value || '').trim();
+      const d = await (await fetch(`/api/runs/${activeRunId}/observations`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, note }),
+      })).json();
+      if (d.ok) { document.getElementById('obsNote').value = ''; showToast(`Recorded ${kind} (machine evidence preserved).`); }
+      else showToast(d.error || 'Permission denied or error.');
+    }
+    async function submitNeosForReport(folder) {
+      const task = prompt('NEOS Task ID (e.g. HOTFIX-003):', 'HOTFIX-003') || '';
+      const d = await (await fetch('/api/integrations/neos', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ report_folder: folder, neos_task_id: task }),
+      })).json();
+      showToast(d.ok ? `NEOS (${d.mode}): ${d.submission.delivery_status}` : (d.error || 'Error'));
+    }
+    async function loadScorecardAndTelemetry() {
+      try {
+        const sc = await (await fetch('/api/scorecard')).json();
+        const s = sc.scorecard || {};
+        document.getElementById('scorecardSummary').textContent = s.overall_status === 'UNVERIFIED'
+          ? s.note
+          : `Status: ${s.overall_status} | Pos: ${s.positive_control_accuracy_pct}% (${s.positive_controls}) | Neg: ${s.negative_control_accuracy_pct}% (${s.negative_controls}) | FalsePos: ${s.critical_false_positives} | ProdGuard: ${s.production_guard_verified}`;
+        const th = await (await fetch('/api/telemetry/health')).json();
+        const p = th.providers || {};
+        document.getElementById('telemetryProviders').innerHTML = Object.entries(p)
+          .map(([k, v]) => `<span class="badge ${v.status === 'available' || v.status === 'healthy' || v.status === 'configured' ? 'ok' : 'warn'}" style="margin:2px;">${k}: ${v.status}</span>`).join(' ');
+      } catch (_) {}
+    }
+    async function loadRegressions() {
+      try {
+        const d = await (await fetch('/api/regressions')).json();
+        const tb = document.getElementById('regBody');
+        tb.innerHTML = '';
+        for (const r of (d.defects || [])) {
+          const tr = document.createElement('tr');
+          tr.innerHTML = `<td><code>${r.defect_id}</code></td><td>${r.neos_task_id}</td><td><span class="badge ${r.status === 'REGRESSED' ? 'fail' : 'warn'}">${r.status}</span></td><td>${r.failure_recurrence_count}</td><td class="subtitle">${r.original_failure_description}</td>`;
+          tb.appendChild(tr);
+        }
+      } catch (_) {}
+    }
+    function exportCompare(fmt) {
+      const a = document.getElementById('cmpA').value, b = document.getElementById('cmpB').value;
+      if (!a || !b) { showToast('Select baseline and candidate runs first.'); return; }
+      window.open(`/api/history/compare-export?runs=${encodeURIComponent(a + ',' + b)}&format=${encodeURIComponent(fmt)}`, '_blank');
     }
     async function loadConfig() {
       const res = await fetch('/api/config');
@@ -432,9 +576,13 @@
       return Array.from(document.querySelectorAll('.' + cls + ':checked')).map(cb => cb.value);
     }
     async function startScenario(suiteId) {
-      const isQuick = document.getElementById('execMode').value === 'quick_smoke';
+      lastSuiteId = suiteId;
+      const modeVal = document.getElementById('execMode').value;
+      const isQuick = modeVal === 'quick_smoke';
       const options = {
         quick_mode: isQuick,
+        execution_mode: modeVal,
+        camera_resolution: document.getElementById('cameraResolution').value || '320x240',
         selected_bots: selectedVals('bot-check'),
         participant_count: parseInt(document.getElementById('participantCount').value || '3', 10),
         repetitions: parseInt(document.getElementById('repetitions').value || '1', 10),
@@ -549,8 +697,9 @@
       tb.innerHTML = '';
       for (const r of (data.reports || []).slice(0, 20)) {
         const links = (r.files || []).filter(f => !f.endsWith('.png')).map(f => `<a href="#" onclick="previewReport('${r.folder}','${f}');return false;">${f}</a>`).join(' · ');
+        const actions = ` · <a href="/api/reports/${r.folder}/repro-package" target="_blank">Repro(.zip)</a> · <a href="/api/reports/${r.folder}/devops-escalation" target="_blank">DevOps</a> · <a href="#" onclick="submitNeosForReport('${r.folder}');return false;">NEOS</a>`;
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td><code>${r.folder}</code></td><td><span class="badge ${r.mode === 'quick_smoke' ? 'warn' : ''}">${r.mode}</span></td><td><span class="badge ${badgeClassFor(r.status)}">${r.status}</span></td><td>${links}</td>`;
+        tr.innerHTML = `<td><code>${r.folder}</code></td><td><span class="badge ${r.mode === 'quick_smoke' ? 'warn' : ''}">${r.mode}</span></td><td><span class="badge ${badgeClassFor(r.status)}">${r.status}</span></td><td>${links}${actions}</td>`;
         tb.appendChild(tr);
       }
     }
@@ -677,7 +826,7 @@
     initChipGrid('botGrid', 'bot-check', ['BOT-01','BOT-02','BOT-03','BOT-04','BOT-05','BOT-06','BOT-07','BOT-08']);
     initChipGrid('journeyGrid', 'jrn-check', ['J1','J2','J3','J4','J5']);
     initChipGrid('advNetGrid', 'advnet-check', ['asym_up','asym_down','high_latency','high_jitter','combined','gradual_ramp','rapid_fluct','outage_matrix','repeated_outages']);
-    loadConfig(); loadBuildInfo(); loadScenarios(); loadReports(); loadHistory(); loadHumanPacks();
+    loadConfig(); loadBuildInfo(); loadScenarios(); loadReports(); loadHistory(); loadHumanPacks(); loadScorecardAndTelemetry(); loadRegressions();
   </script>
 </body>
 </html>

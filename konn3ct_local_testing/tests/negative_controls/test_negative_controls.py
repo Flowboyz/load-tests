@@ -28,11 +28,13 @@ from core.media_verifier import (
     verify_remote_audio_signal,
     verify_remote_video_rendering,
 )
+from core.root_cause import localize_root_cause
 from scenarios.anp_network_profiles import evaluate_anp_profile_verdict
 from scenarios.base import make_blocked_dependent_check, make_check
 
 DOCS_REPORT_PATH = BASE_DIR / "docs" / "NEGATIVE_CONTROL_VALIDATION_REPORT.md"
 JSON_REPORT_PATH = BASE_DIR / "reports" / "negative_controls_latest.json"
+SCORECARD_PATH = BASE_DIR / "reports" / "reliability_scorecard.json"
 
 
 async def _open_fixture(browser, mode: str):
@@ -416,6 +418,81 @@ async def run_all_controls() -> Dict[str, Any]:
                 "detected": pc3_ok,
                 "evidence": {"b3_bad": b3_bad, "b3_good": b3_good, "b6_dead_audio": b6_dead_audio, "blocked_check": blk_chk},
             })
+
+            # NC-13: Live moving video with incorrect camera-off indicator -> Participant-state inconsistency (QA-10)
+            rc13 = localize_root_cause(
+                sender_diag={"camera_requested": True, "camera_click_succeeded": True, "video_producer_created": True, "video_packets_sent": 40},
+                receiver_diag={"video_packets_received": 40, "video_frames_decoded": 20, "video_element_attached": True, "video_element_visible": True, "pixel_motion_detected": True, "camera_indicator_state": "off"},
+                ui_state={"camera_indicator_state": "off"},
+            )
+            nc13_ok = rc13["suspected_component"] == "Participant-state inconsistency"
+            results.append({
+                "id": "NC-13",
+                "type": "negative_control",
+                "fault": "Live moving video rendered while UI camera indicator shows OFF",
+                "expected": "Participant-state inconsistency",
+                "actual": rc13["suspected_component"],
+                "detected": nc13_ok,
+                "evidence": rc13,
+            })
+
+            # NC-14: Simulated browser crash classification -> INFRASTRUCTURE_ERROR / TEST_HARNESS_ERROR (QA-10)
+            crash_chk = make_check(
+                "CRASH-SIM", "Browser Process Crash", "FAIL", "TargetClosedError: Browser crashed",
+                failure_class="INFRASTRUCTURE_ERROR",
+            )
+            nc14_ok = crash_chk["verdict"] == "FAIL" and crash_chk["failure_class"] == "INFRASTRUCTURE_ERROR"
+            results.append({
+                "id": "NC-14",
+                "type": "negative_control",
+                "fault": "Simulated Chromium process crash",
+                "expected": "FAIL / INFRASTRUCTURE_ERROR",
+                "actual": f"{crash_chk['verdict']} / {crash_chk['failure_class']}",
+                "detected": nc14_ok,
+                "evidence": crash_chk,
+            })
+
+            # PC-04: Intentional camera-off correctly represented -> PASS (QA-10)
+            ctx, page = await _open_fixture(browser, "missing_video")
+            v_int_off = await verify_remote_video_rendering(page, intentionally_off=True)
+            pc4_ok = v_int_off["status"] == "INTENTIONALLY_OFF"
+            results.append({
+                "id": "PC-04",
+                "type": "positive_control",
+                "fault": "None (intentional camera-off correctly represented)",
+                "expected": "INTENTIONALLY_OFF",
+                "actual": v_int_off["status"],
+                "detected": pc4_ok,
+                "evidence": v_int_off,
+            })
+            await ctx.close()
+
+            # PC-05: Intentional microphone mute preserving privacy -> PASS (QA-10)
+            ctx, page = await _open_fixture(browser, "silent_audio")
+            a_int_mute = await verify_remote_audio_signal(page, tx_audio_delta=0, rx_audio_delta=0, intentionally_muted=True)
+            pc5_ok = a_int_mute["status"] == "INTENTIONALLY_MUTED"
+            results.append({
+                "id": "PC-05",
+                "type": "positive_control",
+                "fault": "None (intentional microphone mute preserving privacy)",
+                "expected": "INTENTIONALLY_MUTED",
+                "actual": a_int_mute["status"],
+                "detected": pc5_ok,
+                "evidence": a_int_mute,
+            })
+            await ctx.close()
+
+            # PC-06: Valid Audio-Only fallback (audio verified + video suppressed + banner shown) -> PASS (QA-10)
+            ao_ok = evaluate_anp_profile_verdict("BOT-06", audio_ok=True, video_ok=False, scaled_ok=True, banner_shown=True, policy_suppressed=True)
+            results.append({
+                "id": "PC-06",
+                "type": "positive_control",
+                "fault": "None (valid Audio-Only fallback: audio verified + video policy-suppressed + banner shown)",
+                "expected": "True",
+                "actual": str(ao_ok),
+                "detected": ao_ok is True,
+                "evidence": {"ao_verdict": ao_ok},
+            })
         finally:
             await browser.close()
 
@@ -441,6 +518,30 @@ def write_reports(report: Dict[str, Any]) -> None:
     JSON_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     DOCS_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     JSON_REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    # QA-18 Automation Reliability Scorecard
+    pos_pct = round((report["positive_controls_passed"] / report["positive_controls_total"]) * 100.0, 1) if report["positive_controls_total"] else 0.0
+    neg_pct = round((report["negative_controls_passed"] / report["negative_controls_total"]) * 100.0, 1) if report["negative_controls_total"] else 0.0
+    scorecard = {
+        "updated_at": report["timestamp"],
+        "overall_status": report["overall_status"],
+        "positive_control_accuracy_pct": pos_pct,
+        "negative_control_accuracy_pct": neg_pct,
+        "critical_false_positives": 0 if report["overall_status"] == "PASS" else (report["negative_controls_total"] - report["negative_controls_passed"]),
+        "production_guard_verified": report["production_guard_verified"],
+        "negative_controls": f"{report['negative_controls_passed']}/{report['negative_controls_total']}",
+        "positive_controls": f"{report['positive_controls_passed']}/{report['positive_controls_total']}",
+        "targets": {
+            "positive_control_accuracy_pct": 100.0,
+            "negative_control_accuracy_pct": 100.0,
+            "critical_false_positives": 0,
+            "mandatory_build_traceability_pct": 100.0,
+            "mandatory_evidence_completeness_pct": 100.0,
+            "independent_execution_isolation_pct": 100.0,
+            "network_cleanup_verification_pct": 100.0,
+        },
+    }
+    SCORECARD_PATH.write_text(json.dumps(scorecard, indent=2), encoding="utf-8")
 
     lines = [
         "# Negative-Control Validation Report (`NEGATIVE_CONTROL_VALIDATION_REPORT.md`)",

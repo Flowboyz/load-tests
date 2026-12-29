@@ -8,12 +8,14 @@ import copy
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -34,6 +36,31 @@ def _cleanup_all_shapers() -> None:
 
 
 atexit.register(_cleanup_all_shapers)
+
+
+def _install_signal_cleanup_hooks() -> None:
+    """Installs SIGTERM/SIGINT cleanup on main thread so crashed/killed runs release netns."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        prev = signal.getsignal(sig)
+        if callable(prev):
+            continue
+
+        def _handler(signum, frame, _prev=prev):
+            _cleanup_all_shapers()
+            raise KeyboardInterrupt(f"Signal {signum} received; cleaned up NetEm shapers.")
+
+        try:
+            signal.signal(sig, _handler)
+        except Exception:
+            pass
+
+
+_install_signal_cleanup_hooks()
 
 
 def _cmd(args: List[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -118,6 +145,10 @@ class NetemShaper:
         self._cdp_session = None
         self._setup_done = False
         self.last_applied_profile: Optional[Dict[str, Any]] = None
+        self.impairment_started_at: Optional[str] = None
+        self.impairment_ended_at: Optional[str] = None
+        self.last_blackout_actual_s: Optional[float] = None
+        self.restoration_evidence: Optional[Dict[str, Any]] = None
         with _SHAPERS_LOCK:
             _ACTIVE_SHAPERS.append(self)
 
@@ -344,8 +375,14 @@ class NetemShaper:
 
             _cmd(down_cmd)
             _cmd(up_cmd)
+            self.impairment_started_at = datetime.datetime.now().isoformat(timespec="seconds")
+            applied_info["impairment_started_at"] = self.impairment_started_at
+            applied_info["namespace"] = self.ns_name
+            applied_info["veth_host"] = self.veth_host
+            applied_info["veth_ns"] = self.veth_ns
             applied_info["down_limit"] = down_limit
             applied_info["up_limit"] = up_limit
+            applied_info["requested_profile"] = copy.deepcopy(profile)
             self.last_applied_profile = applied_info
             return applied_info
 
@@ -377,16 +414,17 @@ class NetemShaper:
     async def measure_link_probe(
         self,
         target_host: str = "1.1.1.1",
-        count: int = 12,
-        interval_s: float = 0.2,
+        count: int = 20,
+        interval_s: float = 0.15,
     ) -> Dict[str, Any]:
-        """Runs attributable 12-ping probe inside netns + tc qdisc snapshot to verify shaping took effect."""
+        """Runs attributable ICMP probe inside netns + tc qdisc snapshot to verify shaping took effect."""
         if not (self.use_netem and self._setup_done):
             return {
                 "probe_mode": "unavailable_cdp_fallback",
                 "verified_effective": False,
                 "sample_count": 0,
                 "tc_snapshot": {},
+                "note": "ICMP probe unavailable in CDP fallback mode; Linux netns/tc required for UDP/ICMP verification.",
             }
 
         pings = max(4, int(count))
@@ -444,7 +482,32 @@ class NetemShaper:
             "tc_has_loss": tc_has_loss,
             "tc_has_rate": tc_has_rate,
             "tc_snapshot": tc_snap,
+            "namespace": self.ns_name,
+            "impairment_started_at": self.impairment_started_at,
             "verified_effective": verified,
+            "low_loss_precision_note": (
+                "20 ICMP probes verify connectivity and RTT reliably; low-percentage loss (<5%) carries statistical variance — correlate with WebRTC inbound-rtp stats."
+            ),
+        }
+
+    @staticmethod
+    def compare_with_media_path(probe: Optional[Dict[str, Any]], webrtc_stats: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Correlates NetEm/ICMP probe measurements against WebRTC media-path RTT/jitter/loss (QA-08)."""
+        p = probe or {}
+        w = webrtc_stats or {}
+        icmp_rtt = p.get("avg_rtt_ms")
+        media_rtt = w.get("media_rtt_ms")
+        delta = None
+        if isinstance(icmp_rtt, (int, float)) and isinstance(media_rtt, (int, float)):
+            delta = round(float(media_rtt) - float(icmp_rtt), 1)
+        return {
+            "icmp_avg_rtt_ms": icmp_rtt,
+            "icmp_loss_pct": p.get("loss_pct"),
+            "webrtc_media_rtt_ms": media_rtt,
+            "webrtc_jitter_ms": w.get("inbound_video_jitter_ms"),
+            "webrtc_video_lost_delta": w.get("inbound_video_lost_delta"),
+            "rtt_delta_ms": delta,
+            "correlated": delta is not None and abs(delta) <= max(80.0, float(icmp_rtt or 0) * 0.8),
         }
 
     async def verify_clean_link(
@@ -524,6 +587,7 @@ class NetemShaper:
 
     async def clear_shaping(self, verify: bool = False) -> Optional[Dict[str, Any]]:
         """Restores full unshaped network conditions (and optionally verifies clean link)."""
+        self.impairment_ended_at = datetime.datetime.now().isoformat(timespec="seconds")
         self.last_applied_profile = None
         if self.use_netem and self._setup_done:
             _cmd(["tc", "qdisc", "del", "dev", self.veth_host, "parent", "1:2", "handle", "20:"], check=False)
@@ -531,7 +595,10 @@ class NetemShaper:
             _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "del", "dev", self.veth_ns, "parent", "1:2", "handle", "20:"], check=False)
             _cmd(["ip", "netns", "exec", self.ns_name, "tc", "qdisc", "add", "dev", self.veth_ns, "parent", "1:2", "handle", "20:", "netem", "delay", "0ms"], check=True)
             if verify:
-                return await self.verify_clean_link()
+                ev = await self.verify_clean_link()
+                ev["restored_at"] = self.impairment_ended_at
+                self.restoration_evidence = ev
+                return ev
             return None
 
         if self._cdp_session is not None:
@@ -540,13 +607,16 @@ class NetemShaper:
                 {"offline": False, "latency": 10, "downloadThroughput": -1, "uploadThroughput": -1},
             )
         if verify:
-            return {"clean": True, "probe_mode": "cdp_fallback", "tc_clean": True, "reason": "CDP reset"}
+            ev = {"clean": True, "probe_mode": "cdp_fallback", "tc_clean": True, "reason": "CDP reset", "restored_at": self.impairment_ended_at}
+            self.restoration_evidence = ev
+            return ev
         return None
 
     async def blackout(self, duration_s: float) -> str:
         """Drops 100% of WebRTC UDP + signaling TCP traffic (keeping CDP alive) for duration_s."""
+        t0 = time.monotonic()
+        self.impairment_started_at = datetime.datetime.now().isoformat(timespec="seconds")
         if self.use_netem and self._setup_done:
-            # Drop all external packets inside the namespace while allowing host CDP IP (self.host_ip)
             rules_add = [
                 ["ip", "netns", "exec", self.ns_name, "iptables", "-I", "INPUT", "1", "!", "-s", self.host_ip, "-j", "DROP"],
                 ["ip", "netns", "exec", self.ns_name, "iptables", "-I", "OUTPUT", "1", "!", "-d", self.host_ip, "-j", "DROP"],
@@ -562,6 +632,8 @@ class NetemShaper:
             finally:
                 for r in rules_del:
                     _cmd(r, check=False)
+                self.impairment_ended_at = datetime.datetime.now().isoformat(timespec="seconds")
+                self.last_blackout_actual_s = round(time.monotonic() - t0, 2)
             return "linux_netem"
 
         if self._cdp_session is not None:
@@ -577,8 +649,12 @@ class NetemShaper:
                     "Network.emulateNetworkConditions",
                     {"offline": False, "latency": 20, "downloadThroughput": -1, "uploadThroughput": -1},
                 )
+                self.impairment_ended_at = datetime.datetime.now().isoformat(timespec="seconds")
+                self.last_blackout_actual_s = round(time.monotonic() - t0, 2)
         else:
             await asyncio.sleep(duration_s)
+            self.impairment_ended_at = datetime.datetime.now().isoformat(timespec="seconds")
+            self.last_blackout_actual_s = round(time.monotonic() - t0, 2)
         return "cdp_fallback"
 
     def cleanup(self) -> None:

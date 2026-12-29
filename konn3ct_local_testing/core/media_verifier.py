@@ -27,6 +27,38 @@ def get_media_profile(index: int) -> Dict[str, Any]:
     return dict(PARTICIPANT_PROFILES[index % len(PARTICIPANT_PROFILES)])
 
 
+# Configurable synthetic camera profiles (QA-15). Default remains 320x240 for b2df495 comparison.
+CAMERA_PROFILES: Dict[str, Dict[str, Any]] = {
+    "320x240": {"width": 320, "height": 240, "fps": 15, "label": "Low-end device (default)"},
+    "640x360": {"width": 640, "height": 360, "fps": 15, "label": "Low-resolution widescreen"},
+    "640x480": {"width": 640, "height": 480, "fps": 15, "label": "Standard webcam"},
+    "1280x720": {"width": 1280, "height": 720, "fps": 15, "label": "HD camera"},
+    "1920x1080": {"width": 1920, "height": 1080, "fps": 15, "label": "Full HD"},
+    "360x640": {"width": 360, "height": 640, "fps": 15, "label": "Mobile portrait"},
+    "720x1280": {"width": 720, "height": 1280, "fps": 15, "label": "Mobile HD portrait"},
+}
+
+
+def resolve_camera_profile(spec: Optional[str] = None, fps_override: Optional[int] = None) -> Dict[str, Any]:
+    """Resolves a camera profile key (e.g. '640x360') with safe fallback to '320x240'."""
+    key = str(spec or "320x240").strip().lower()
+    if key in CAMERA_PROFILES:
+        prof = dict(CAMERA_PROFILES[key])
+        prof["profile_key"] = key
+    else:
+        parts = key.split("x")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            w = max(64, (int(parts[0]) // 2) * 2)
+            h = max(64, (int(parts[1]) // 2) * 2)
+            prof = {"width": w, "height": h, "fps": 15, "label": f"Custom {w}x{h}", "profile_key": f"{w}x{h}"}
+        else:
+            prof = dict(CAMERA_PROFILES["320x240"])
+            prof["profile_key"] = "320x240"
+    if fps_override and int(fps_override) > 0:
+        prof["fps"] = int(fps_override)
+    return prof
+
+
 def ensure_distinct_y4m(
     profile_index: int,
     width: int = 320,
@@ -35,6 +67,9 @@ def ensure_distinct_y4m(
     duration_s: float = 3.0,
 ) -> str:
     """Generates a deterministic looping YUV4MPEG2 (I420) synthetic moving video unique to profile_index."""
+    width = max(64, (int(width) // 2) * 2)
+    height = max(64, (int(height) // 2) * 2)
+    fps = max(5, int(fps))
     prof = get_media_profile(profile_index)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     target = CACHE_DIR / f"video_{prof['id']}_{width}x{height}_{fps}fps.y4m"
@@ -687,6 +722,13 @@ async def verify_remote_audio_signal(
     )
 
 
+def _unavail(val: Any, reason: str, unavailable_reasons: Dict[str, str], field: str) -> Any:
+    if val is None:
+        unavailable_reasons[field] = reason
+        return "UNAVAILABLE"
+    return val
+
+
 def build_attribution_diagnostics(
     sender_telemetry: Optional[Dict[str, Any]],
     receiver_telemetry: Optional[Dict[str, Any]],
@@ -699,7 +741,7 @@ def build_attribution_diagnostics(
     net_probe: Optional[Dict[str, Any]] = None,
     host_resources: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Builds the CTO-approved QA-02 structured sender/media_server/receiver/network diagnostics tuple."""
+    """Builds the CTO QA-02 complete sender (22 fields), media_server, receiver (25 fields), and network diagnostics."""
     s_tel = sender_telemetry or {}
     r_tel = receiver_telemetry or {}
     m = media_metrics or {}
@@ -708,23 +750,50 @@ def build_attribution_diagnostics(
     cam = sender_camera_meta or {}
     rx_consumers = r_tel.get("remote_video_consumers") or []
     first_c = rx_consumers[0] if rx_consumers else {}
+    unavail: Dict[str, str] = {}
+
+    src_res = s_tel.get("camera_source_resolution") or ""
+    src_w, src_h = None, None
+    if isinstance(src_res, str) and "x" in src_res:
+        ps = src_res.split("x", 1)
+        if ps[0].isdigit() and ps[1].isdigit():
+            src_w, src_h = int(ps[0]), int(ps[1])
+
+    cam_fps = s_tel.get("camera_source_fps")
+    if cam_fps is None and cam.get("camera_fps"):
+        cam_fps = cam.get("camera_fps")
 
     sender_diag = {
+        "participant_id": _unavail(s_tel.get("participant_id") or cam.get("participant_id"), "not_exposed_by_app", unavail, "sender.participant_id"),
+        "session_id": _unavail(s_tel.get("session_id") or cam.get("session_id"), "not_exposed_by_app", unavail, "sender.session_id"),
         "camera_requested": cam.get("camera_requested"),
         "camera_click_succeeded": cam.get("camera_click_succeeded"),
-        "camera_permission": s_tel.get("camera_permission"),
-        "camera_track_enabled": s_tel.get("camera_track_enabled"),
-        "camera_track_ready_state": s_tel.get("camera_track_ready_state"),
-        "camera_source_resolution": s_tel.get("camera_source_resolution"),
+        "camera_permission": _unavail(s_tel.get("camera_permission"), "permissions_api_unavailable", unavail, "sender.camera_permission"),
+        "camera_enabled": _unavail(s_tel.get("camera_track_enabled"), "no_video_track", unavail, "sender.camera_enabled"),
+        "camera_track_enabled": _unavail(s_tel.get("camera_track_enabled"), "no_video_track", unavail, "sender.camera_track_enabled"),
+        "camera_track_ready_state": _unavail(s_tel.get("camera_track_ready_state"), "no_video_track", unavail, "sender.camera_track_ready_state"),
+        "camera_track_muted": _unavail(s_tel.get("camera_track_muted"), "no_video_track", unavail, "sender.camera_track_muted"),
+        "camera_source_width": _unavail(src_w, "track_settings_unavailable", unavail, "sender.camera_source_width"),
+        "camera_source_height": _unavail(src_h, "track_settings_unavailable", unavail, "sender.camera_source_height"),
+        "camera_source_fps": _unavail(cam_fps, "track_settings_unavailable", unavail, "sender.camera_source_fps"),
+        "camera_source_resolution": src_res or "UNAVAILABLE",
+        "video_producer_id": _unavail(s_tel.get("local_video_producer_id"), "no_local_video_producer", unavail, "sender.video_producer_id"),
         "video_producer_created": s_tel.get("has_local_video_producer"),
+        "video_producer_paused": _unavail(s_tel.get("local_video_producer_paused"), "no_local_video_producer", unavail, "sender.video_producer_paused"),
         "video_frames_encoded": int(m.get("frames_encoded_delta") if m.get("frames_encoded_delta") is not None else s_tel.get("frames_encoded") or 0),
         "video_packets_sent": int(m.get("tx_video_delta") if m.get("tx_video_delta") is not None else s_tel.get("outbound_video_packets") or 0),
-        "audio_packets_sent": int(m.get("tx_audio_delta") if m.get("tx_audio_delta") is not None else s_tel.get("outbound_audio_packets") or 0),
+        "video_bytes_sent": _unavail(m.get("tx_video_bytes_delta") if m.get("tx_video_bytes_delta") is not None else s_tel.get("outbound_video_bytes"), "stats_unavailable", unavail, "sender.video_bytes_sent"),
         "active_simulcast_layers": s_tel.get("active_simulcast_layers") or [],
+        "outbound_bitrate": _unavail(s_tel.get("available_outgoing_bitrate"), "stats_unavailable", unavail, "sender.outbound_bitrate"),
+        "audio_producer_id": _unavail(s_tel.get("local_audio_producer_id"), "not_exposed_by_app", unavail, "sender.audio_producer_id"),
+        "audio_packets_sent": int(m.get("tx_audio_delta") if m.get("tx_audio_delta") is not None else s_tel.get("outbound_audio_packets") or 0),
+        "audio_signal_level": _unavail(s_tel.get("audio_signal_level", a_meas.get("maxRms")), "not_sampled", unavail, "sender.audio_signal_level"),
+        "microphone_enabled": _unavail(s_tel.get("local_audio_track_state") == "live" if s_tel.get("local_audio_track_state") else None, "not_exposed_by_app", unavail, "sender.microphone_enabled"),
+        "microphone_muted": _unavail(s_tel.get("desired_mic_muted"), "not_exposed_by_app", unavail, "sender.microphone_muted"),
     }
     media_server_diag = {
-        "producer_id": s_tel.get("local_video_producer_id"),
-        "consumer_id": first_c.get("consumerId"),
+        "producer_id": s_tel.get("local_video_producer_id") or "UNAVAILABLE",
+        "consumer_id": first_c.get("consumerId") or "UNAVAILABLE",
         "producer_paused": s_tel.get("local_video_producer_paused"),
         "consumer_paused": first_c.get("paused"),
         "preferred_spatial_layer": first_c.get("preferredSpatialLayer") if first_c else r_tel.get("preferred_spatial_layer"),
@@ -732,33 +801,46 @@ def build_attribution_diagnostics(
         "available_outgoing_bitrate": s_tel.get("available_outgoing_bitrate"),
         "keyframe_requests": int(m.get("inbound_pli_delta") or 0),
         "keyframes_forwarded": int(m.get("outbound_pli_delta") or 0),
-        "sfu_api_status": (sfu_metrics or {}).get("status", "not_queried"),
+        "sfu_api_status": (sfu_metrics or {}).get("status", "UNAVAILABLE"),
+        "sfu_source_tag": "sfu_api" if (sfu_metrics or {}).get("status") == "ok" else "browser_stats_only",
     }
-    rx_res = None
-    if v_meas.get("videoWidth") or v_meas.get("videoHeight"):
-        rx_res = f"{v_meas.get('videoWidth', 0)}x{v_meas.get('videoHeight', 0)}"
-    elif m.get("rx_width") or m.get("rx_height"):
-        rx_res = f"{m.get('rx_width', 0)}x{m.get('rx_height', 0)}"
+    rx_w = int(v_meas.get("videoWidth") or m.get("rx_width") or 0)
+    rx_h = int(v_meas.get("videoHeight") or m.get("rx_height") or 0)
+    rx_res = f"{rx_w}x{rx_h}" if (rx_w or rx_h) else "UNAVAILABLE"
+    v_reason = (video_verdict or {}).get("failure_reason")
+    a_ok = (audio_verdict or {}).get("status") in ("PASS", "INTENTIONALLY_MUTED")
+    rx_fps = _unavail(v_meas.get("videoFps") or r_tel.get("frames_per_second"), "fps_not_reported", unavail, "receiver.video_fps")
 
     receiver_diag = {
-        "remote_participant_id": v_meas.get("remoteParticipantId"),
+        "participant_id": _unavail(r_tel.get("participant_id"), "not_exposed_by_app", unavail, "receiver.participant_id"),
+        "remote_participant_id": _unavail(v_meas.get("remoteParticipantId"), "not_exposed_by_app", unavail, "receiver.remote_participant_id"),
+        "consumer_id": _unavail(first_c.get("consumerId"), "no_remote_video_consumer", unavail, "receiver.consumer_id"),
+        "consumer_paused": _unavail(first_c.get("paused"), "no_remote_video_consumer", unavail, "receiver.consumer_paused"),
         "remote_video_consumers_count": len(rx_consumers),
         "video_packets_received": int(m.get("rx_video_delta") if m.get("rx_video_delta") is not None else r_tel.get("inbound_video_packets") or 0),
+        "video_bytes_received": _unavail(m.get("rx_video_bytes_delta") if m.get("rx_video_bytes_delta") is not None else r_tel.get("inbound_video_bytes"), "stats_unavailable", unavail, "receiver.video_bytes_received"),
         "video_frames_received": int(m.get("frames_received_delta") if m.get("frames_received_delta") is not None else r_tel.get("frames_received") or 0),
         "video_frames_decoded": int(m.get("frames_decoded_delta") if m.get("frames_decoded_delta") is not None else r_tel.get("frames_decoded") or 0),
         "video_frames_dropped": int(m.get("frames_dropped_delta") if m.get("frames_dropped_delta") is not None else r_tel.get("frames_dropped") or 0),
         "video_frames_presented": v_meas.get("videoFramesPresented", v_meas.get("rvfcCount")),
+        "video_width": rx_w,
+        "video_height": rx_h,
+        "video_fps": rx_fps,
         "video_resolution": rx_res,
         "video_element_attached": bool(v_meas.get("videoElementAttached", v_meas.get("videoFound"))),
         "video_element_visible": bool(v_meas.get("videoElementVisible", False)),
         "video_track_enabled": v_meas.get("videoTrackEnabled"),
         "video_track_muted": v_meas.get("videoTrackMuted"),
-        "avatar_displayed": bool(v_meas.get("avatarDisplayed", False)),
+        "avatar_displayed": bool(v_meas.get("avatarDisplayed", not bool(v_meas.get("videoFound")))),
         "camera_indicator_state": v_meas.get("cameraIndicatorState", "unknown"),
         "pixel_motion_detected": v_meas.get("pixelMotionDetected"),
+        "black_frame_detected": bool(v_meas.get("isBlackScreen")) if v_meas.get("videoFound") else None,
+        "frozen_frame_detected": (v_reason == "FROZEN_VIDEO_DETECTED") if v_meas.get("videoFound") else None,
         "frame_mad": v_meas.get("frameMad"),
         "avg_rgb": v_meas.get("avgRgb"),
         "audio_packets_received": int(m.get("rx_audio_delta") if m.get("rx_audio_delta") is not None else r_tel.get("inbound_audio_packets") or 0),
+        "audio_signal_verified": bool(a_ok) if audio_verdict else None,
+        "audio_playback_verified": bool(a_ok) if audio_verdict else None,
         "audio_rms": a_meas.get("maxRms"),
         "audio_dominant_hz": a_meas.get("dominantHz"),
     }
@@ -768,11 +850,16 @@ def build_attribution_diagnostics(
         "inbound_video_lost_delta": int(m.get("inbound_video_lost_delta") or 0),
         "icmp_probe": net_probe,
     }
+    total_fields = len(sender_diag) + len(receiver_diag)
+    present_fields = total_fields - len([k for k in unavail if k.startswith(("sender.", "receiver."))])
+    completeness_pct = round((present_fields / total_fields) * 100.0, 1) if total_fields else 0.0
     return {
         "sender": sender_diag,
         "media_server": media_server_diag,
         "receiver": receiver_diag,
         "network": network_diag,
+        "unavailable_reasons": unavail,
+        "evidence_completeness_pct": completeness_pct,
         "host_infra_healthy": host_resources.get("infra_healthy") if isinstance(host_resources, dict) else None,
     }
 
