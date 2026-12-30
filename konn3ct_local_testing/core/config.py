@@ -149,6 +149,8 @@ def load_config(overrides: Optional[Dict[str, Any]] = None) -> TargetConfig:
         "anp_profiles": get_default_anp_copy(),
     }
 
+    # Optional fields that a user may explicitly clear to "" in config.local.json without falling back to .env
+    optional_clearable = {"commit_sha", "deploy_ref"}
     local_data = _read_local_json()
     for k, v in local_data.items():
         if k == "anp_profiles" and isinstance(v, dict):
@@ -157,7 +159,7 @@ def load_config(overrides: Optional[Dict[str, Any]] = None) -> TargetConfig:
                 if isinstance(pv, dict):
                     base_anp[pk] = {**base_anp.get(pk, {}), **pv}
             merged["anp_profiles"] = base_anp
-        elif v is not None and v != "":
+        elif v is not None and (v != "" or k in optional_clearable):
             merged[k] = v
 
     if overrides:

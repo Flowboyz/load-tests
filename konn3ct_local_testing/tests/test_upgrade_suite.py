@@ -98,6 +98,20 @@ class TestUpgradeSuite(unittest.TestCase):
             self.assertIn(k, diag["receiver"])
         self.assertEqual(diag["sender"]["participant_id"], "UNAVAILABLE")
 
+    def test_optional_commit_sha_can_be_cleared(self):
+        import os
+        from unittest.mock import patch
+        import core.config as cfg_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_local = Path(td) / "config.local.json"
+            fake_local.write_text(json.dumps({"commit_sha": "", "deploy_ref": ""}), encoding="utf-8")
+            with patch.object(cfg_mod, "LOCAL_CONFIG_PATH", fake_local), patch.dict(os.environ, {"COMMIT_SHA": "15cfbe5", "DEPLOY_REF": "old"}):
+                c = load_config()
+                self.assertEqual(c.commit_sha, "")
+                self.assertEqual(c.deploy_ref, "")
+                self.assertEqual(classify_build_status("b2df4954c375c0dd663e41c765049fe115359fb0", None, expected_sha=c.commit_sha), "VERIFIED")
+
     def test_build_statuses_and_netem_correlation(self):
         self.assertEqual(classify_build_status("abc1234", None, expected_sha="abc1234"), "VERIFIED")
         self.assertEqual(classify_build_status(None, "v1.2.3"), "PARTIALLY VERIFIED")

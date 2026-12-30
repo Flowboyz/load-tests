@@ -125,7 +125,7 @@
         <div id="roomCheckMsg" class="subtitle" style="margin-top:4px;"></div>
         <div class="row">
           <div><label>Executed By</label><input id="executedBy" type="text" /></div>
-          <div><label>Expected Build SHA (optional)</label><input id="commitSha" type="text" placeholder="b2df495" /></div>
+          <div><label>Expected Build SHA (optional)</label><input id="commitSha" type="text" placeholder="Leave blank to auto-verify live build" /></div>
         </div>
         <label>External API Key (optional, masked &amp; gitignored)</label>
         <input id="externalApiKey" type="password" placeholder="Leave blank to keep saved key" />
@@ -444,7 +444,8 @@
         const st = b.build_status || (b.verified ? 'VERIFIED' : 'UNVERIFIED');
         const cls = st === 'VERIFIED' ? 'ok' : (st === 'MISMATCH' || st === 'BUILD CHANGED' ? 'fail' : 'warn');
         const sha = b.verified_commit_sha || b.app_build_id || '';
-        el.innerHTML = `<span class="badge ${cls}" title="${b.note || ''}">Build: ${sha ? sha + ' ' : ''}(${st})</span>`;
+        const shortSha = sha ? sha.slice(0, 10) : '';
+        el.innerHTML = `<span class="badge ${cls}" title="${b.note || ''}">Build: ${shortSha ? shortSha + ' ' : ''}(${st})</span>`;
       } catch (_) {}
     }
     let lastSuiteId = null;
